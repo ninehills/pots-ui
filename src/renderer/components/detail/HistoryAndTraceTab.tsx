@@ -37,6 +37,10 @@ import {
   getSubmissionUiStatusMeta,
 } from '../../utils/format';
 import { countSubagentNodes } from '../../utils/subagentTree';
+import {
+  buildInitialTracePageResult,
+  mergePolledTracePageResult,
+} from '../../utils/tracePageSync';
 import { CopyButton } from '../common/CopyButton';
 import { CostSourceBadge } from '../common/StatusBadge';
 import { ConversationEntryCard } from './ConversationEntryCard';
@@ -101,24 +105,6 @@ function computeEntryCategoryCounts(entries: readonly ConversationEntryDetail[])
     }
   }
   return counts;
-}
-
-function buildInitialTracePageResult(
-  botId: string,
-  traces: readonly SpanTrace[],
-  traceSummary: TraceSummary,
-): TracePageResult {
-  const total = Math.max(traceSummary.totalTraces, traces.length);
-  return {
-    botId,
-    items: traces,
-    total,
-    errorTotal: traceSummary.errorTraces,
-    page: 1,
-    pageSize: TRACE_PAGE_SIZE,
-    totalPages: Math.max(1, Math.ceil(total / TRACE_PAGE_SIZE)),
-    availableReasons: traceSummary.availableReasons,
-  };
 }
 
 function buildPaginationWindow(
@@ -210,21 +196,38 @@ export function HistoryAndTraceTab({
   const [traceSearchInput, setTraceSearchInput] = useState<string>('');
   const [debouncedTraceSearch, setDebouncedTraceSearch] = useState<string>('');
   const [tracePageResult, setTracePageResult] = useState<TracePageResult>(() =>
-    buildInitialTracePageResult(botId, traces, traceSummary),
+    buildInitialTracePageResult(botId, traces, traceSummary, TRACE_PAGE_SIZE),
   );
   const [traceLoading, setTraceLoading] = useState<boolean>(false);
   const [traceError, setTraceError] = useState<string | null>(null);
   const [selectedTraceId, setSelectedTraceId] = useState<string>(
-    (traceFocusIntent
-      ? traces.find((t) => t.traceId === traceFocusIntent.traceId)?.traceId
-      : undefined) ??
-      traces[0]?.traceId ??
-      '',
+    traceFocusIntent?.traceId ?? traces[0]?.traceId ?? '',
   );
 
   const traceReqSeqRef = useRef(0);
   const skipNextTraceQueryKeyRef = useRef<string | null>(null);
   const consumedTraceIntentSeqRef = useRef<number | null>(null);
+  const lastSyncedTracePropsRef = useRef<{
+    readonly botId: string;
+    readonly traces: readonly SpanTrace[];
+    readonly traceSummary: TraceSummary;
+  }>({ botId, traces, traceSummary });
+  const traceSyncSnapshotRef = useRef({
+    tracePage,
+    traceReasonFilter,
+    traceOnlyErrors,
+    debouncedTraceSearch,
+    traceFocusIntent,
+    selectedTraceId,
+  });
+  traceSyncSnapshotRef.current = {
+    tracePage,
+    traceReasonFilter,
+    traceOnlyErrors,
+    debouncedTraceSearch,
+    traceFocusIntent,
+    selectedTraceId,
+  };
 
   const totalSubagents = useMemo(() => countSubagentNodes(subagentTree), [subagentTree]);
 
@@ -249,36 +252,45 @@ export function HistoryAndTraceTab({
     setTraceSearchInput('');
     setDebouncedTraceSearch('');
     setTraceError(null);
-    setTracePageResult(buildInitialTracePageResult(botId, traces, traceSummary));
+    lastSyncedTracePropsRef.current = { botId, traces, traceSummary };
+    setTracePageResult(buildInitialTracePageResult(botId, traces, traceSummary, TRACE_PAGE_SIZE));
     setSelectedTraceId(traces[0]?.traceId ?? '');
     skipNextTraceQueryKeyRef.current = null;
   }, [botConversationKey, botId, history.pages, traceSummary, traces]);
 
   useEffect(() => {
+    const last = lastSyncedTracePropsRef.current;
     if (
-      tracePage === 1 &&
-      traceReasonFilter === 'all' &&
-      !traceOnlyErrors &&
-      debouncedTraceSearch === '' &&
-      !traceFocusIntent
+      last.botId === botId &&
+      last.traces === traces &&
+      last.traceSummary === traceSummary
     ) {
-      setTracePageResult((prev) => {
-        if (prev.botId !== botId || prev.page === 1) {
-          return buildInitialTracePageResult(botId, traces, traceSummary);
-        }
-        return prev;
-      });
+      return;
     }
-  }, [
-    botId,
-    debouncedTraceSearch,
-    traceFocusIntent,
-    traceOnlyErrors,
-    tracePage,
-    traceReasonFilter,
-    traceSummary,
-    traces,
-  ]);
+    lastSyncedTracePropsRef.current = { botId, traces, traceSummary };
+
+    const snapshot = traceSyncSnapshotRef.current;
+    if (
+      snapshot.tracePage !== 1 ||
+      snapshot.traceReasonFilter !== 'all' ||
+      snapshot.traceOnlyErrors ||
+      snapshot.debouncedTraceSearch !== '' ||
+      snapshot.traceFocusIntent !== null
+    ) {
+      return;
+    }
+
+    setTracePageResult((prev) =>
+      mergePolledTracePageResult({
+        prev,
+        botId,
+        traces,
+        traceSummary,
+        selectedTraceId: snapshot.selectedTraceId,
+        pageSize: TRACE_PAGE_SIZE,
+      }),
+    );
+  }, [botId, traceSummary, traces]);
 
   useEffect(() => {
     const trimmed = searchQuery.trim();
@@ -386,6 +398,7 @@ export function HistoryAndTraceTab({
       })
       .catch((err: unknown) => {
         if (traceReqSeqRef.current !== reqSeq) return;
+        skipNextTraceQueryKeyRef.current = `${botId}:${traceSyncSnapshotRef.current.tracePage}:all:all:`;
         setTraceError(formatErrorMessage(err));
         onConsumeTraceFocusIntent(traceFocusIntent.intentSeq);
       })
@@ -398,14 +411,15 @@ export function HistoryAndTraceTab({
 
   useEffect(() => {
     if (subMode !== 'trace') return;
-    if (traceFocusIntent && consumedTraceIntentSeqRef.current !== traceFocusIntent.intentSeq) {
+    if (traceFocusIntent !== null) {
       return;
     }
 
     const statusParam: 'all' | 'error' = traceOnlyErrors ? 'error' : 'all';
     const queryKey = `${botId}:${tracePage}:${traceReasonFilter}:${statusParam}:${debouncedTraceSearch}`;
-    if (skipNextTraceQueryKeyRef.current === queryKey) {
-      skipNextTraceQueryKeyRef.current = null;
+    const skippedKey = skipNextTraceQueryKeyRef.current;
+    skipNextTraceQueryKeyRef.current = null;
+    if (skippedKey === queryKey) {
       return;
     }
 

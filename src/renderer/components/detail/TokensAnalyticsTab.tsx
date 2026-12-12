@@ -20,6 +20,11 @@ import {
   formatTokensCompact,
   formatUsd,
 } from '../../utils/format';
+import {
+  filterTokenBucketsByModel,
+  mergeTokenBucketsByTimestamp,
+  selectTokenBucketsByRange,
+} from '../../utils/tokenBuckets';
 import { CostSourceBadge } from '../common/StatusBadge';
 
 interface TokensAnalyticsTabProps {
@@ -43,24 +48,6 @@ const EMPTY_TOKEN_METRIC: TokenUsageMetric = {
   byModel: [],
 };
 
-function selectBucketsByRange(
-  metric: TokenUsageMetric,
-  range: TokenTimeRange,
-): readonly TokenUsageBucket[] {
-  switch (range) {
-    case '24h':
-      return metric.hourly24h;
-    case '7d':
-      return metric.daily7d;
-    case '30d':
-      return metric.daily30d;
-    default: {
-      const exhaustive: never = range;
-      return exhaustive;
-    }
-  }
-}
-
 export function TokensAnalyticsTab({
   scope: initialScope,
   bot,
@@ -78,7 +65,7 @@ export function TokensAnalyticsTab({
   const [modelFilter, setModelFilter] = useState<string>('all');
   const [sortKey, setSortKey] = useState<SortKey>('totalTokens');
   const [sortAsc, setSortAsc] = useState(false);
-  const [hoveredBucketIdx, setHoveredBucketIdx] = useState<number | null>(null);
+  const [hoveredBucketTimestamp, setHoveredBucketTimestamp] = useState<number | null>(null);
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const [chartContainerWidth, setChartContainerWidth] = useState<number>(820);
 
@@ -106,23 +93,33 @@ export function TokensAnalyticsTab({
   }, []);
 
   const effectiveScope = allowScopeSwitch ? scope : initialScope;
+  const activeModelFilter = effectiveScope === 'global' ? modelFilter : 'all';
 
   const filteredBots = useMemo(() => {
+    if (effectiveScope === 'bot' && bot) {
+      const matched = bots.find((item) => item.id === bot.id);
+      return [matched ?? bot];
+    }
     return bots.filter((item) => {
-      if (effectiveScope === 'bot' && bot && item.id !== bot.id) return false;
       if (effectiveScope === 'global' && hostFilter !== 'all' && item.hostId !== hostFilter) {
         return false;
       }
-      if (effectiveScope === 'global' && modelFilter !== 'all') {
+      if (activeModelFilter !== 'all') {
         const botSpecific = globalMetric.byBot?.[item.id];
         const usesFilteredModel =
-          item.model === modelFilter ||
-          Boolean(botSpecific?.byModel.some((m) => m.model === modelFilter));
+          item.model === activeModelFilter ||
+          Boolean(botSpecific?.byModel.some((m) => m.model === activeModelFilter)) ||
+          Boolean(
+            botSpecific &&
+              selectTokenBucketsByRange(botSpecific, range).some(
+                (b) => b.model === activeModelFilter,
+              ),
+          );
         if (!usesFilteredModel) return false;
       }
       return true;
     });
-  }, [bots, bot, effectiveScope, globalMetric.byBot, hostFilter, modelFilter]);
+  }, [bots, bot, effectiveScope, globalMetric.byBot, hostFilter, activeModelFilter, range]);
 
   const perBotSeries = useMemo(() => {
     return filteredBots.map((item) => {
@@ -130,81 +127,37 @@ export function TokensAnalyticsTab({
         effectiveScope === 'bot' && bot && item.id === bot.id
           ? (botMetric ?? globalMetric.byBot?.[item.id] ?? EMPTY_TOKEN_METRIC)
           : (globalMetric.byBot?.[item.id] ?? EMPTY_TOKEN_METRIC);
+      const rawBuckets = selectTokenBucketsByRange(metric, range);
       return {
         bot: item,
         metric,
-        buckets: selectBucketsByRange(metric, range),
+        buckets: filterTokenBucketsByModel(rawBuckets, activeModelFilter),
       };
     });
-  }, [filteredBots, effectiveScope, bot, botMetric, globalMetric.byBot, range]);
+  }, [filteredBots, effectiveScope, bot, botMetric, globalMetric.byBot, range, activeModelFilter]);
 
   const buckets = useMemo<readonly TokenUsageBucket[]>(() => {
-    const isUnfilteredGlobal =
-      effectiveScope === 'global' && hostFilter === 'all' && modelFilter === 'all';
-    const globalRangeBuckets = selectBucketsByRange(globalMetric, range);
-    if (isUnfilteredGlobal && globalRangeBuckets.length > 0 && !globalMetric.byBot) {
-      return globalRangeBuckets;
+    const mergedModelLabel =
+      activeModelFilter !== 'all'
+        ? activeModelFilter
+        : effectiveScope === 'bot'
+          ? (bot?.model ?? 'bot')
+          : 'cluster-filtered';
+
+    if (effectiveScope === 'global' && hostFilter === 'all' && !globalMetric.byBot) {
+      return mergeTokenBucketsByTimestamp(
+        [selectTokenBucketsByRange(globalMetric, range)],
+        activeModelFilter,
+        mergedModelLabel,
+      );
     }
 
-    const template =
-      perBotSeries.find((entry) => entry.buckets.length > 0)?.buckets ?? globalRangeBuckets;
-    if (template.length === 0) {
-      return [];
-    }
-
-    if (perBotSeries.length === 0) {
-      return template.map((base) => ({
-        ...base,
-        model: 'filtered-empty',
-        requests: 0,
-        uncachedInputTokens: 0,
-        cacheReadTokens: 0,
-        cacheWriteTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        lowCacheRequests: 0,
-        lowCacheCostUsd: 0,
-      }));
-    }
-
-    return template.map((base, idx) => {
-      let requests = 0;
-      let uncachedInputTokens = 0;
-      let cacheReadTokens = 0;
-      let cacheWriteTokens = 0;
-      let outputTokens = 0;
-      let costUsd = 0;
-      let lowCacheRequests = 0;
-      let lowCacheCostUsd = 0;
-
-      for (const entry of perBotSeries) {
-        const b = entry.buckets[idx];
-        if (!b) continue;
-        requests += b.requests;
-        uncachedInputTokens += b.uncachedInputTokens;
-        cacheReadTokens += b.cacheReadTokens;
-        cacheWriteTokens += b.cacheWriteTokens;
-        outputTokens += b.outputTokens;
-        costUsd += b.costUsd;
-        lowCacheRequests += b.lowCacheRequests;
-        lowCacheCostUsd += b.lowCacheCostUsd;
-      }
-
-      return {
-        bucketLabel: base.bucketLabel,
-        timestamp: base.timestamp,
-        model: effectiveScope === 'bot' ? (bot?.model ?? 'bot') : 'cluster-filtered',
-        requests,
-        uncachedInputTokens,
-        cacheReadTokens,
-        cacheWriteTokens,
-        outputTokens,
-        costUsd: roundMicroUsd(costUsd),
-        lowCacheRequests,
-        lowCacheCostUsd: roundMicroUsd(lowCacheCostUsd),
-      };
-    });
-  }, [perBotSeries, globalMetric, range, effectiveScope, hostFilter, modelFilter, bot?.model]);
+    return mergeTokenBucketsByTimestamp(
+      perBotSeries.map((entry) => entry.buckets),
+      activeModelFilter,
+      mergedModelLabel,
+    );
+  }, [perBotSeries, globalMetric, range, effectiveScope, hostFilter, activeModelFilter, bot?.model]);
 
   const summary = useMemo(() => {
     let cacheRead = 0;
@@ -262,7 +215,7 @@ export function TokensAnalyticsTab({
     >();
 
     const appendDist = (entry: ModelTokenDistribution) => {
-      if (effectiveScope === 'global' && modelFilter !== 'all' && entry.model !== modelFilter) {
+      if (activeModelFilter !== 'all' && entry.model !== activeModelFilter) {
         return;
       }
       const existing = modelMap.get(entry.model);
@@ -307,38 +260,58 @@ export function TokensAnalyticsTab({
 
     if (modelMap.size === 0) {
       for (const entry of perBotSeries) {
-        const model = entry.bot.model;
-        if (effectiveScope === 'global' && modelFilter !== 'all' && model !== modelFilter) {
-          continue;
-        }
-        let requests = 0;
-        let uncachedInputTokens = 0;
-        let cacheReadTokens = 0;
-        let cacheWriteTokens = 0;
-        let outputTokens = 0;
-        let equivalentCostUsd = 0;
+        const groupedByModel = new Map<
+          string,
+          {
+            requests: number;
+            uncachedInputTokens: number;
+            cacheReadTokens: number;
+            cacheWriteTokens: number;
+            outputTokens: number;
+            equivalentCostUsd: number;
+          }
+        >();
         for (const b of entry.buckets) {
-          requests += b.requests;
-          uncachedInputTokens += b.uncachedInputTokens;
-          cacheReadTokens += b.cacheReadTokens;
-          cacheWriteTokens += b.cacheWriteTokens;
-          outputTokens += b.outputTokens;
-          equivalentCostUsd += b.costUsd;
+          const model = b.model || entry.bot.model;
+          const acc = groupedByModel.get(model);
+          if (acc) {
+            acc.requests += b.requests;
+            acc.uncachedInputTokens += b.uncachedInputTokens;
+            acc.cacheReadTokens += b.cacheReadTokens;
+            acc.cacheWriteTokens += b.cacheWriteTokens;
+            acc.outputTokens += b.outputTokens;
+            acc.equivalentCostUsd += b.costUsd;
+          } else {
+            groupedByModel.set(model, {
+              requests: b.requests,
+              uncachedInputTokens: b.uncachedInputTokens,
+              cacheReadTokens: b.cacheReadTokens,
+              cacheWriteTokens: b.cacheWriteTokens,
+              outputTokens: b.outputTokens,
+              equivalentCostUsd: b.costUsd,
+            });
+          }
         }
-        if (requests === 0 && uncachedInputTokens + cacheReadTokens + outputTokens === 0) {
-          continue;
+        for (const [model, stats] of groupedByModel.entries()) {
+          if (
+            stats.requests === 0 &&
+            stats.uncachedInputTokens + stats.cacheReadTokens + stats.outputTokens === 0
+          ) {
+            continue;
+          }
+          appendDist({
+            model,
+            billingKind: resolveModelBillingKind(model),
+            requests: stats.requests,
+            uncachedInputTokens: stats.uncachedInputTokens,
+            cacheReadTokens: stats.cacheReadTokens,
+            cacheWriteTokens: stats.cacheWriteTokens,
+            outputTokens: stats.outputTokens,
+            equivalentCostUsd: roundMicroUsd(stats.equivalentCostUsd),
+            costSource:
+              model === entry.bot.model ? entry.bot.tokenSummary24h.costSource : undefined,
+          });
         }
-        appendDist({
-          model,
-          billingKind: resolveModelBillingKind(model),
-          requests,
-          uncachedInputTokens,
-          cacheReadTokens,
-          cacheWriteTokens,
-          outputTokens,
-          equivalentCostUsd: roundMicroUsd(equivalentCostUsd),
-          costSource: entry.bot.tokenSummary24h.costSource,
-        });
       }
     }
 
@@ -362,7 +335,7 @@ export function TokensAnalyticsTab({
           b.cacheReadTokens + b.uncachedInputTokens + b.cacheWriteTokens + b.outputTokens -
           (a.cacheReadTokens + a.uncachedInputTokens + a.cacheWriteTokens + a.outputTokens),
       );
-  }, [perBotSeries, effectiveScope, hostFilter, modelFilter, globalMetric.byModel]);
+  }, [perBotSeries, effectiveScope, hostFilter, activeModelFilter, globalMetric.byModel]);
 
   const summaryCostSource = useMemo<CostSource | undefined>(() => {
     const sources: (CostSource | undefined)[] = [];
@@ -370,10 +343,12 @@ export function TokensAnalyticsTab({
       sources.push(dist.costSource);
     }
     for (const entry of perBotSeries) {
-      sources.push(entry.bot.tokenSummary24h.costSource);
+      if (activeModelFilter === 'all' || entry.bot.model === activeModelFilter) {
+        sources.push(entry.bot.tokenSummary24h.costSource);
+      }
     }
     return mergeCostSources(sources);
-  }, [modelDistributions, perBotSeries]);
+  }, [modelDistributions, perBotSeries, activeModelFilter]);
 
   const maxBucketTokens = useMemo(() => {
     let maxVal = 1;
@@ -414,9 +389,17 @@ export function TokensAnalyticsTab({
       const input = cacheRead + uncached + cacheWrite;
       const totalTokens = input + output;
       const cacheRate = input > 0 ? cacheRead / input : 0;
+      const matchedByModel =
+        activeModelFilter === 'all'
+          ? metric.byModel
+          : metric.byModel.filter((m) => m.model === activeModelFilter);
+      const fallbackCostSource =
+        activeModelFilter === 'all' || item.model === activeModelFilter
+          ? item.tokenSummary24h.costSource
+          : undefined;
       const costSource = mergeCostSources([
-        ...metric.byModel.map((m) => m.costSource),
-        item.tokenSummary24h.costSource,
+        ...matchedByModel.map((m) => m.costSource),
+        fallbackCostSource,
       ]);
 
       return {
@@ -434,7 +417,7 @@ export function TokensAnalyticsTab({
       return sortAsc ? diff : -diff;
     });
     return rows;
-  }, [perBotSeries, sortKey, sortAsc]);
+  }, [perBotSeries, activeModelFilter, sortKey, sortAsc]);
 
   const uniqueModels = useMemo(() => {
     const set = new Set<string>();
@@ -444,8 +427,18 @@ export function TokensAnalyticsTab({
     for (const m of globalMetric.byModel) {
       if (m.model) set.add(m.model);
     }
+    if (globalMetric.byBot) {
+      for (const botMetricItem of Object.values(globalMetric.byBot)) {
+        for (const m of botMetricItem.byModel) {
+          if (m.model) set.add(m.model);
+        }
+        for (const b of botMetricItem.daily30d) {
+          if (b.model) set.add(b.model);
+        }
+      }
+    }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [bots, globalMetric.byModel]);
+  }, [bots, globalMetric.byBot, globalMetric.byModel]);
 
   const handleSort = (key: SortKey) => {
     if (sortKey === key) {
@@ -456,7 +449,10 @@ export function TokensAnalyticsTab({
     }
   };
 
-  const hoveredBucket = hoveredBucketIdx !== null ? buckets[hoveredBucketIdx] : undefined;
+  const hoveredBucket =
+    hoveredBucketTimestamp !== null
+      ? buckets.find((bucket) => bucket.timestamp === hoveredBucketTimestamp)
+      : undefined;
   const hasSubscriptionModel =
     modelDistributions.some((m) => m.billingKind === 'subscription') ||
     filteredBots.some((b) => resolveModelBillingKind(b.model) === 'subscription');
@@ -687,7 +683,7 @@ export function TokensAnalyticsTab({
             className="w-full h-[224px] block"
             role="img"
             aria-label="Tokens 堆叠趋势图"
-            onMouseLeave={() => setHoveredBucketIdx(null)}
+            onMouseLeave={() => setHoveredBucketTimestamp(null)}
           >
             {[0, 0.25, 0.5, 0.75, 1].map((tick) => {
               const y = baselineY - tick * plotHeight;
@@ -730,7 +726,7 @@ export function TokensAnalyticsTab({
               const yCacheWrite = yUncached - hCacheWrite;
               const yOutput = yCacheWrite - hOutput;
 
-              const isHovered = hoveredBucketIdx === idx;
+              const isHovered = hoveredBucketTimestamp === bucket.timestamp;
               const labelEvery =
                 buckets.length > 16
                   ? chartContainerWidth < 560
@@ -742,8 +738,8 @@ export function TokensAnalyticsTab({
 
               return (
                 <g
-                  key={bucket.bucketLabel}
-                  onMouseEnter={() => setHoveredBucketIdx(idx)}
+                  key={bucket.timestamp}
+                  onMouseEnter={() => setHoveredBucketTimestamp(bucket.timestamp)}
                   className="cursor-pointer"
                 >
                   <rect
