@@ -30,6 +30,96 @@ export interface ResolvedLocalHome {
   readonly hostId: string;
   readonly physicalPath: string;
   readonly displayPath: string;
+  readonly hostAliasOverride?: string;
+  readonly hostnameOverride?: string;
+}
+
+export function resolveLocalHostAliases(env: NodeJS.ProcessEnv): readonly string[] {
+  if (env.POTS_UI_TEST_MODE !== '1') {
+    return [];
+  }
+  const raw = env.POTS_UI_LOCAL_HOST_ALIASES;
+  if (!raw || raw.trim().length === 0) {
+    return [];
+  }
+  return raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
+export function resolveDisplayHomeDir(env: NodeJS.ProcessEnv, homeDir: string): string {
+  if (env.POTS_UI_TEST_MODE !== '1') {
+    return homeDir;
+  }
+  const raw = env.POTS_UI_DISPLAY_HOME;
+  if (!raw || raw.trim().length === 0) {
+    return homeDir;
+  }
+  return path.resolve(raw.trim());
+}
+
+function tryFoldHomePrefix(targetPath: string, homePrefix: string): string | undefined {
+  if (homePrefix.length === 0) {
+    return undefined;
+  }
+  const folded = formatDisplayPath(targetPath, homePrefix);
+  return folded !== targetPath ? folded : undefined;
+}
+
+export function formatLocalDisplayPath(
+  targetPath: string,
+  displayHomeDir: string,
+  fallbackHomeDir: string,
+): string {
+  const candidates: string[] = [];
+  const pushCandidate = (dir: string): void => {
+    if (dir.length > 0 && !candidates.includes(dir)) {
+      candidates.push(dir);
+    }
+  };
+
+  pushCandidate(displayHomeDir);
+  if (displayHomeDir.length > 0) {
+    try {
+      pushCandidate(fs.realpathSync(displayHomeDir));
+    } catch {
+      // 展示主目录尚未创建时按原路径前缀匹配
+    }
+  }
+  pushCandidate(fallbackHomeDir);
+  if (fallbackHomeDir.length > 0) {
+    try {
+      pushCandidate(fs.realpathSync(fallbackHomeDir));
+    } catch {
+      // 回退主目录不存在时忽略 realpath
+    }
+  }
+
+  for (const candidate of candidates) {
+    const folded = tryFoldHomePrefix(targetPath, candidate);
+    if (folded !== undefined) {
+      return folded;
+    }
+  }
+
+  if (path.isAbsolute(targetPath)) {
+    try {
+      const realTarget = fs.realpathSync(targetPath);
+      if (realTarget !== targetPath) {
+        for (const candidate of candidates) {
+          const folded = tryFoldHomePrefix(realTarget, candidate);
+          if (folded !== undefined) {
+            return folded;
+          }
+        }
+      }
+    } catch {
+      // 目标路径不存在时直接保留原路径
+    }
+  }
+
+  return targetPath;
 }
 
 function parseEnvLocalHomes(raw: string | undefined, homeDir: string): string[] | undefined {
@@ -143,6 +233,10 @@ export class RuntimeConfigStore {
     return this.readPersisted()?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   }
 
+  resolveDisplayHomeDir(): string {
+    return resolveDisplayHomeDir(this.env, this.homeDir);
+  }
+
   resolveLocalHomes(): readonly ResolvedLocalHome[] {
     const envHomes = parseEnvLocalHomes(this.env.POTS_UI_LOCAL_HOMES, this.homeDir);
     const persistedHomes = this.readPersisted()?.localPotsHomes ?? [];
@@ -160,11 +254,27 @@ export class RuntimeConfigStore {
       physicalPaths = [defaultHome];
     }
 
-    return physicalPaths.map((physicalPath, index) => ({
-      hostId: index === 0 ? 'local' : `local-${index + 1}`,
-      physicalPath,
-      displayPath: formatDisplayPath(physicalPath, this.homeDir),
-    }));
+    const displayHomeDir = this.resolveDisplayHomeDir();
+    const hostAliases = resolveLocalHostAliases(this.env);
+    return physicalPaths.map((physicalPath, index) => {
+      const hostId = index === 0 ? 'local' : `local-${index + 1}`;
+      const matchedAlias = hostAliases[index];
+      const fallbackAlias = hostAliases.length > 0 ? hostAliases[0] : undefined;
+      const hostAliasOverride =
+        matchedAlias ?? (fallbackAlias ? `${fallbackAlias} (${hostId})` : undefined);
+      const hostnameOverride = matchedAlias
+        ? `${matchedAlias}.local`
+        : fallbackAlias
+          ? `${fallbackAlias}.local`
+          : undefined;
+      return {
+        hostId,
+        physicalPath,
+        displayPath: formatLocalDisplayPath(physicalPath, displayHomeDir, this.homeDir),
+        ...(hostAliasOverride ? { hostAliasOverride } : {}),
+        ...(hostnameOverride ? { hostnameOverride } : {}),
+      };
+    });
   }
 
   buildRuntimeConfig(effectiveLocalHomes: readonly LocalHomeProbeSummary[]): AppRuntimeConfig {

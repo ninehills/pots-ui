@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createIpcError } from '../../shared/ipcChannels.js';
 import type { ModelPriceEntry } from '../../shared/modelPricing.js';
 import {
-  formatDisplayPath,
+  formatDisplayPathForHomes,
   formatSecretRef,
   redactJsonText,
   redactSensitivePayload,
@@ -474,7 +474,52 @@ function hasParentTraversalSegment(rawPath: string): boolean {
   return rawPath.split(/[/\\]+/).some((segment) => segment === '..');
 }
 
-function checkSecretFileExists(potsHome: string, rawSecretRef: string, homeDir: string): string {
+function buildDisplayHomeCandidates(displayHomeDir: string, homeDir: string): string[] {
+  const candidates: string[] = [];
+  const push = (dir: string): void => {
+    if (dir.length > 0 && !candidates.includes(dir)) {
+      candidates.push(dir);
+    }
+  };
+  push(displayHomeDir);
+  if (displayHomeDir.length > 0) {
+    push(safeRealpath(displayHomeDir));
+  }
+  push(homeDir);
+  if (homeDir.length > 0) {
+    push(safeRealpath(homeDir));
+  }
+  return candidates;
+}
+
+function formatCollectorDisplayPath(
+  targetPath: string,
+  displayHomeDir: string,
+  homeDir: string,
+): string {
+  const candidates = buildDisplayHomeCandidates(displayHomeDir, homeDir);
+  const direct = formatDisplayPathForHomes(targetPath, candidates);
+  if (direct !== targetPath) {
+    return direct;
+  }
+  if (path.isAbsolute(targetPath)) {
+    const realTarget = safeRealpath(targetPath);
+    if (realTarget !== targetPath) {
+      const foldedReal = formatDisplayPathForHomes(realTarget, candidates);
+      if (foldedReal !== realTarget) {
+        return foldedReal;
+      }
+    }
+  }
+  return targetPath;
+}
+
+function checkSecretFileExists(
+  potsHome: string,
+  rawSecretRef: string,
+  homeDir: string,
+  displayHomeDir: string,
+): string {
   const trimmed = rawSecretRef.trim();
   if (trimmed.length === 0 || trimmed.includes('\0') || hasParentTraversalSegment(trimmed)) {
     return formatSecretRef('invalid', false);
@@ -504,7 +549,7 @@ function checkSecretFileExists(potsHome: string, rawSecretRef: string, homeDir: 
   }
 
   if (resolvedHomeDir.length > 0 && isPathWithinRoot(resolvedHomeDir, candidate)) {
-    const displayRef = formatDisplayPath(candidate, resolvedHomeDir);
+    const displayRef = formatCollectorDisplayPath(candidate, displayHomeDir, resolvedHomeDir);
     // 严格只探测存在性，严禁读取凭据文件任何字节
     return formatSecretRef(displayRef, fs.existsSync(candidate));
   }
@@ -512,19 +557,23 @@ function checkSecretFileExists(potsHome: string, rawSecretRef: string, homeDir: 
   return formatSecretRef(path.basename(candidate) || 'invalid', false);
 }
 
-function normalizeHomePathsDeep(value: unknown, homeDir: string): unknown {
+function normalizeHomePathsDeep(
+  value: unknown,
+  displayHomeDir: string,
+  homeDir: string,
+): unknown {
   if (typeof value === 'string') {
-    return formatDisplayPath(value, homeDir);
+    return formatCollectorDisplayPath(value, displayHomeDir, homeDir);
   }
   if (value === null || typeof value !== 'object') {
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => normalizeHomePathsDeep(item, homeDir));
+    return value.map((item) => normalizeHomePathsDeep(item, displayHomeDir, homeDir));
   }
   const output: Record<string, unknown> = {};
   for (const [key, entryValue] of Object.entries(value)) {
-    output[key] = normalizeHomePathsDeep(entryValue, homeDir);
+    output[key] = normalizeHomePathsDeep(entryValue, displayHomeDir, homeDir);
   }
   return output;
 }
@@ -533,6 +582,7 @@ function sanitizeRawBotJson(params: {
   readonly rawText: string;
   readonly potsHome: string;
   readonly homeDir: string;
+  readonly displayHomeDir: string;
 }): string {
   try {
     const parsed: unknown = JSON.parse(params.rawText);
@@ -549,11 +599,16 @@ function sanitizeRawBotJson(params: {
         }
         const next: Record<string, unknown> = { ...rec };
         if (typeof next.secrets === 'string' && next.secrets.trim().length > 0) {
-          next.secrets = checkSecretFileExists(params.potsHome, next.secrets, params.homeDir);
+          next.secrets = checkSecretFileExists(
+            params.potsHome,
+            next.secrets,
+            params.homeDir,
+            params.displayHomeDir,
+          );
         } else if (Array.isArray(next.secrets)) {
           next.secrets = next.secrets.map((entry) =>
             typeof entry === 'string' && entry.trim().length > 0
-              ? checkSecretFileExists(params.potsHome, entry, params.homeDir)
+              ? checkSecretFileExists(params.potsHome, entry, params.homeDir, params.displayHomeDir)
               : entry,
           );
         }
@@ -564,18 +619,23 @@ function sanitizeRawBotJson(params: {
     if (vncRec && typeof vncRec.passwordFile === 'string' && vncRec.passwordFile.trim().length > 0) {
       redacted.vnc = {
         ...vncRec,
-        passwordFile: checkSecretFileExists(params.potsHome, vncRec.passwordFile, params.homeDir),
+        passwordFile: checkSecretFileExists(
+          params.potsHome,
+          vncRec.passwordFile,
+          params.homeDir,
+          params.displayHomeDir,
+        ),
       };
     }
-    const normalized = normalizeHomePathsDeep(redacted, params.homeDir);
+    const normalized = normalizeHomePathsDeep(redacted, params.displayHomeDir, params.homeDir);
     return JSON.stringify(normalized, null, 2);
   } catch {
-    const redactedText = redactJsonText(params.rawText, 2);
-    if (params.homeDir.length > 0) {
-      const normalizedHome = params.homeDir.endsWith('/')
-        ? params.homeDir.slice(0, -1)
-        : params.homeDir;
-      return redactedText.split(normalizedHome).join('~');
+    let redactedText = redactJsonText(params.rawText, 2);
+    for (const candidate of buildDisplayHomeCandidates(params.displayHomeDir, params.homeDir)) {
+      const normalizedHome = candidate.endsWith('/') ? candidate.slice(0, -1) : candidate;
+      if (normalizedHome.length > 0) {
+        redactedText = redactedText.split(normalizedHome).join('~');
+      }
     }
     return redactedText;
   }
@@ -623,6 +683,7 @@ function parseBotDefinitionFiles(params: {
   readonly folderId: string;
   readonly botId: string;
   readonly homeDir: string;
+  readonly displayHomeDir?: string;
   readonly liveStatus?: LiveControlStatus;
 }): {
   readonly parsedName: string;
@@ -677,12 +738,20 @@ function parseBotDefinitionFiles(params: {
       : undefined;
 
     let secretsMasked: string | undefined;
+    const effectiveDisplayHomeDir = params.displayHomeDir ?? params.homeDir;
     if (typeof rec.secrets === 'string' && rec.secrets.trim().length > 0) {
-      secretsMasked = checkSecretFileExists(params.potsHome, rec.secrets, params.homeDir);
+      secretsMasked = checkSecretFileExists(
+        params.potsHome,
+        rec.secrets,
+        params.homeDir,
+        effectiveDisplayHomeDir,
+      );
     } else if (Array.isArray(rec.secrets)) {
       const refs = rec.secrets
         .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
-        .map((entry) => checkSecretFileExists(params.potsHome, entry, params.homeDir));
+        .map((entry) =>
+          checkSecretFileExists(params.potsHome, entry, params.homeDir, effectiveDisplayHomeDir),
+        );
       if (refs.length > 0) {
         secretsMasked = refs.join(', ');
       }
@@ -728,6 +797,7 @@ function parseBotDefinitionFiles(params: {
                   params.potsHome,
                   vncPasswordFile,
                   params.homeDir,
+                  params.displayHomeDir ?? params.homeDir,
                 ),
               }
             : {}),
@@ -783,15 +853,17 @@ function parseBotDefinitionFiles(params: {
     .filter((section) => section.length > 0)
     .join('\n\n');
 
+  const effectiveDisplayHomeDir = params.displayHomeDir ?? params.homeDir;
   const definitionError = parseError.length > 0 ? redactText(parseError) : undefined;
   const configBundle: BotConfigBundle = {
     botId: params.botId,
-    folderPath: formatDisplayPath(params.botDir, params.homeDir),
+    folderPath: formatCollectorDisplayPath(params.botDir, effectiveDisplayHomeDir, params.homeDir),
     ...(definitionError ? { definitionError } : {}),
     rawBotJson: sanitizeRawBotJson({
       rawText,
       potsHome: params.potsHome,
       homeDir: params.homeDir,
+      displayHomeDir: effectiveDisplayHomeDir,
     }),
     parsedBotJson: {
       name,
@@ -896,6 +968,9 @@ export async function collectLocalHostSnapshot(params: {
   readonly hostId: string;
   readonly potsHome: string;
   readonly homeDir: string;
+  readonly displayHomeDir?: string;
+  readonly hostAliasOverride?: string;
+  readonly hostnameOverride?: string;
   readonly activeRestartFolderKeys: ReadonlySet<string>;
   readonly allocateBotId: (hostId: string, folderId: string) => string;
   readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
@@ -948,6 +1023,7 @@ export async function collectLocalHostSnapshot(params: {
       folderId,
       botId,
       homeDir: params.homeDir,
+      displayHomeDir: params.displayHomeDir,
       liveStatus,
     });
 
@@ -1049,7 +1125,11 @@ export async function collectLocalHostSnapshot(params: {
     'unknown';
 
   const shortHostname = os.hostname().split('.')[0] || 'local';
-  const alias = params.hostId === 'local' ? shortHostname : `${shortHostname} (${params.hostId})`;
+  const alias =
+    params.hostAliasOverride ??
+    (params.hostId === 'local' ? shortHostname : `${shortHostname} (${params.hostId})`);
+  const hostname = params.hostnameOverride ?? os.hostname();
+  const effectiveDisplayHomeDir = params.displayHomeDir ?? params.homeDir;
   const osDescription = `${os.type()} ${os.release()} (${os.arch()})`;
   const reachability: Host['reachability'] = !exists
     ? 'offline'
@@ -1062,10 +1142,10 @@ export async function collectLocalHostSnapshot(params: {
   const host: Host = {
     id: params.hostId,
     alias,
-    hostname: os.hostname(),
+    hostname,
     osDescription,
     connectionMode: 'local',
-    potsHome: formatDisplayPath(params.potsHome, params.homeDir),
+    potsHome: formatCollectorDisplayPath(params.potsHome, effectiveDisplayHomeDir, params.homeDir),
     reachability,
     gateway: {
       running: gw.running,
@@ -1092,6 +1172,7 @@ export async function collectLocalHostSnapshot(params: {
 export async function collectLocalBotDetail(params: {
   readonly descriptor: LocalBotDescriptor;
   readonly homeDir: string;
+  readonly displayHomeDir?: string;
   readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
   readonly now: number;
 }): Promise<{
@@ -1121,6 +1202,7 @@ export async function collectLocalBotDetail(params: {
     folderId: params.descriptor.folderId,
     botId: params.descriptor.botId,
     homeDir: params.homeDir,
+    displayHomeDir: params.displayHomeDir,
     liveStatus,
   });
 
@@ -1204,6 +1286,7 @@ export function collectLocalBotTracePage(params: {
 export async function collectLocalSubagentTree(params: {
   readonly descriptor: LocalBotDescriptor;
   readonly homeDir: string;
+  readonly displayHomeDir?: string;
   readonly filter: SubagentTreeFilter;
   readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
   readonly now: number;
@@ -1227,6 +1310,7 @@ export async function collectLocalSubagentTree(params: {
     folderId: params.descriptor.folderId,
     botId: params.descriptor.botId,
     homeDir: params.homeDir,
+    displayHomeDir: params.displayHomeDir,
     liveStatus,
   });
 
@@ -1247,6 +1331,7 @@ export async function collectLocalSubagentSession(params: {
   readonly descriptor: LocalBotDescriptor;
   readonly childId: string;
   readonly homeDir: string;
+  readonly displayHomeDir?: string;
   readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
   readonly now: number;
 }): Promise<SubagentSessionDetail> {
@@ -1269,6 +1354,7 @@ export async function collectLocalSubagentSession(params: {
     folderId: params.descriptor.folderId,
     botId: params.descriptor.botId,
     homeDir: params.homeDir,
+    displayHomeDir: params.displayHomeDir,
     liveStatus,
   });
 
