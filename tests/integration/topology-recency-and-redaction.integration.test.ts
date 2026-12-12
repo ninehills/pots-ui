@@ -1,4 +1,5 @@
 import os from 'node:os';
+import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { PotsBackendService } from '../../src/main/ipcHandlers.js';
 import {
@@ -97,6 +98,115 @@ describe('topology-recency-and-redaction integration', () => {
       expect(interBotMessages.every((m) => m.traceOwnerBotId === m.toBotId)).toBe(true);
     } finally {
       service.dispose();
+    }
+  });
+
+  it('applies POTS_UI_LOCAL_HOST_ALIASES and POTS_UI_DISPLAY_HOME only in test mode and masks real hostname and temp paths', async () => {
+    const fixture = await createShowcaseClusterFixture({ withGateway: true });
+    handles.push(fixture);
+
+    expect(fixture.hostAliases).toEqual(['studio-alpha', 'edge-beta']);
+    expect(fixture.primaryPotsHome).toBe(path.join(fixture.virtualHomeDir, '.pots'));
+    expect(fixture.secondaryPotsHome).toBe(path.join(fixture.virtualHomeDir, '.pots-edge'));
+
+    const realHostname = os.hostname();
+    const realShortHost = realHostname.split('.')[0] || 'local';
+
+    const maskedService = new PotsBackendService({
+      userDataDir: fixture.userDataDir,
+      homeDir: os.homedir(),
+      env: {
+        ...process.env,
+        POTS_UI_TEST_MODE: '1',
+        POTS_UI_PROTECT_REAL_HOME: '1',
+        POTS_UI_LOCAL_HOMES: JSON.stringify(fixture.potsHomes),
+        POTS_UI_LOCAL_HOST_ALIASES: fixture.hostAliases.join(','),
+        POTS_UI_DISPLAY_HOME: fixture.virtualHomeDir,
+      },
+    });
+
+    try {
+      const cfg = await maskedService.getRuntimeConfig();
+      expect(cfg.localPotsHomes).toEqual(['~/.pots', '~/.pots-edge']);
+      expect(cfg.effectiveLocalHomes.map((h) => h.displayPath)).toEqual(['~/.pots', '~/.pots-edge']);
+      expect(cfg.effectiveLocalHomes.map((h) => h.potsHome)).toEqual(['~/.pots', '~/.pots-edge']);
+
+      const snapshot = await maskedService.getClusterSnapshot();
+      expect(snapshot.hosts.map((h) => h.alias)).toEqual(['studio-alpha', 'edge-beta']);
+      expect(snapshot.hosts.map((h) => h.hostname)).toEqual([
+        'studio-alpha.local',
+        'edge-beta.local',
+      ]);
+      expect(snapshot.hosts.map((h) => h.potsHome)).toEqual(['~/.pots', '~/.pots-edge']);
+
+      const detail = await maskedService.getBotDetail('coordinator');
+      expect(detail.config.folderPath).toBe('~/.pots/bots/coordinator');
+
+      const serialized = JSON.stringify({ cfg, snapshot, detail });
+      expect(serialized).not.toContain(realHostname);
+      if (realShortHost.length > 0 && realShortHost !== 'local') {
+        expect(serialized).not.toContain(realShortHost);
+      }
+      expect(serialized).not.toContain('/var/folders/');
+      expect(serialized).not.toContain(fixture.virtualHomeDir);
+    } finally {
+      maskedService.dispose();
+    }
+
+    // Empty / single local path probe uses first alias and display home folding
+    const emptyPotsHome = path.join(fixture.virtualHomeDir, '.pots-empty');
+    const emptyService = new PotsBackendService({
+      userDataDir: path.join(fixture.rootDir, 'user-data-empty'),
+      homeDir: os.homedir(),
+      env: {
+        ...process.env,
+        POTS_UI_TEST_MODE: '1',
+        POTS_UI_PROTECT_REAL_HOME: '1',
+        POTS_UI_LOCAL_HOMES: JSON.stringify([emptyPotsHome]),
+        POTS_UI_LOCAL_HOST_ALIASES: 'studio-alpha,edge-beta',
+        POTS_UI_DISPLAY_HOME: fixture.virtualHomeDir,
+      },
+    });
+
+    try {
+      const emptyCfg = await emptyService.getRuntimeConfig();
+      expect(emptyCfg.localPotsHomes).toEqual(['~/.pots-empty']);
+      expect(emptyCfg.effectiveLocalHomes[0]?.displayPath).toBe('~/.pots-empty');
+
+      const emptySnapshot = await emptyService.getClusterSnapshot();
+      expect(emptySnapshot.hosts).toHaveLength(1);
+      expect(emptySnapshot.hosts[0]?.alias).toBe('studio-alpha');
+      expect(emptySnapshot.hosts[0]?.hostname).toBe('studio-alpha.local');
+      expect(emptySnapshot.hosts[0]?.potsHome).toBe('~/.pots-empty');
+    } finally {
+      emptyService.dispose();
+    }
+
+    // Production mode (POTS_UI_TEST_MODE unset) ignores test-only host alias and display home overrides
+    const prodEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete prodEnv.POTS_UI_TEST_MODE;
+    prodEnv.POTS_UI_LOCAL_HOMES = JSON.stringify(fixture.potsHomes);
+    prodEnv.POTS_UI_LOCAL_HOST_ALIASES = 'studio-alpha,edge-beta';
+    prodEnv.POTS_UI_DISPLAY_HOME = fixture.virtualHomeDir;
+
+    const prodService = new PotsBackendService({
+      userDataDir: path.join(fixture.rootDir, 'user-data-prod'),
+      homeDir: os.homedir(),
+      env: prodEnv,
+    });
+
+    try {
+      const prodCfg = await prodService.getRuntimeConfig();
+      expect(prodCfg.isTestMode).toBe(false);
+      expect(prodCfg.localPotsHomes).not.toContain('~/.pots');
+
+      const prodSnapshot = await prodService.getClusterSnapshot();
+      expect(prodSnapshot.hosts[0]?.hostname).toBe(realHostname);
+      expect(prodSnapshot.hosts[0]?.alias).toBe(realShortHost);
+      expect(prodSnapshot.hosts[1]?.alias).toBe(`${realShortHost} (local-2)`);
+      expect(prodSnapshot.hosts[0]?.potsHome).not.toBe('~/.pots');
+    } finally {
+      prodService.dispose();
     }
   });
 });

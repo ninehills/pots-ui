@@ -324,12 +324,16 @@ export class PotsBackendService implements PotsHostAdapter {
     };
 
     const pricingCatalog = this.pricingService.getDynamicCatalogSnapshot();
+    const displayHomeDir = this.runtimeStore.resolveDisplayHomeDir();
     const localResultsPromise = Promise.all(
       localHomes.map((home) =>
         collectLocalHostSnapshot({
           hostId: home.hostId,
           potsHome: home.physicalPath,
           homeDir: this.homeDir,
+          displayHomeDir,
+          ...(home.hostAliasOverride ? { hostAliasOverride: home.hostAliasOverride } : {}),
+          ...(home.hostnameOverride ? { hostnameOverride: home.hostnameOverride } : {}),
           activeRestartFolderKeys: this.opsManager.getActiveRestartFolderKeys(),
           allocateBotId: (_h, f) => f,
           pricingCatalog,
@@ -464,6 +468,7 @@ export class PotsBackendService implements PotsHostAdapter {
       const detail = await collectLocalBotDetail({
         descriptor: localDesc,
         homeDir: this.homeDir,
+        displayHomeDir: this.runtimeStore.resolveDisplayHomeDir(),
         pricingCatalog,
         now: Date.now(),
       });
@@ -561,6 +566,7 @@ export class PotsBackendService implements PotsHostAdapter {
       return collectLocalSubagentTree({
         descriptor: localDesc,
         homeDir: this.homeDir,
+        displayHomeDir: this.runtimeStore.resolveDisplayHomeDir(),
         filter: filter ?? {},
         pricingCatalog,
         now: Date.now(),
@@ -589,6 +595,7 @@ export class PotsBackendService implements PotsHostAdapter {
         descriptor: localDesc,
         childId,
         homeDir: this.homeDir,
+        displayHomeDir: this.runtimeStore.resolveDisplayHomeDir(),
         pricingCatalog,
         now: Date.now(),
       });
@@ -631,6 +638,7 @@ export class PotsBackendService implements PotsHostAdapter {
             const detail = await collectLocalBotDetail({
               descriptor: localDesc,
               homeDir: this.homeDir,
+              displayHomeDir: this.runtimeStore.resolveDisplayHomeDir(),
               pricingCatalog,
               now: Date.now(),
             });
@@ -858,9 +866,14 @@ export class PotsBackendService implements PotsHostAdapter {
           startWaitMs: this.opsStartWaitMs,
         },
       });
-      await this.refreshClusterState();
+      const nextState = await this.refreshClusterState();
+      const refreshedHost = nextState.snapshot.hosts.find((item) => item.id === hostId) ?? result.host;
+      const refreshedBots = nextState.snapshot.bots.filter((bot) => bot.hostId === hostId);
       this.emitClusterEvent('ops');
-      return result;
+      return {
+        host: refreshedHost,
+        updatedBots: refreshedBots.length > 0 ? refreshedBots : result.updatedBots,
+      };
     }
 
     const remoteRecord = state.remoteHostById.get(hostId);

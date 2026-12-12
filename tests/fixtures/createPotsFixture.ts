@@ -845,12 +845,14 @@ export async function createPotsFixture(options?: PotsFixtureOptions): Promise<P
 
 export interface ShowcaseClusterFixtureHandle {
   readonly rootDir: string;
+  readonly virtualHomeDir: string;
   readonly primaryPotsHome: string;
   readonly secondaryPotsHome: string;
   readonly potsHomes: readonly string[];
+  readonly hostAliases: readonly string[];
   readonly userDataDir: string;
   readonly coordinatorDbPath: string;
-  readonly cleanup(): Promise<void>;
+  cleanup(): Promise<void>;
 }
 
 const SHOWCASE_GATEWAY_SCRIPT = String.raw`
@@ -1317,14 +1319,18 @@ function seedCoordinatorShowcaseDb(dbPath: string, now: number): void {
 export async function createShowcaseClusterFixture(options?: {
   readonly prefix?: string;
   readonly withGateway?: boolean;
+  readonly hostAliases?: readonly string[];
 }): Promise<ShowcaseClusterFixtureHandle> {
   const prefix = options?.prefix ?? 'pots-ui-showcase-';
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  const primaryPotsHome = path.join(rootDir, 'host-primary');
-  const secondaryPotsHome = path.join(rootDir, 'host-secondary');
+  const virtualHomeDir = path.join(rootDir, 'home');
+  const primaryPotsHome = path.join(virtualHomeDir, '.pots');
+  const secondaryPotsHome = path.join(virtualHomeDir, '.pots-edge');
+  const hostAliases = options?.hostAliases ?? ['studio-alpha', 'edge-beta'];
   const userDataDir = path.join(rootDir, 'user-data');
   const now = Date.now();
 
+  fs.mkdirSync(virtualHomeDir, { recursive: true });
   fs.mkdirSync(userDataDir, { recursive: true });
 
   const primaryBots: readonly { readonly id: string; readonly model: string; readonly channels: readonly Record<string, unknown>[]; readonly hasError?: boolean }[] = [
@@ -1461,9 +1467,11 @@ export async function createShowcaseClusterFixture(options?: {
 
   return {
     rootDir,
+    virtualHomeDir,
     primaryPotsHome,
     secondaryPotsHome,
     potsHomes: [primaryPotsHome, secondaryPotsHome],
+    hostAliases,
     userDataDir,
     coordinatorDbPath: path.join(primaryPotsHome, 'bots', 'coordinator', 'bot.sqlite'),
     cleanup: async () => {

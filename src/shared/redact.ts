@@ -115,3 +115,19 @@ export function formatDisplayPath(targetPath: string, homeDir: string): string {
   }
   return targetPath;
 }
+
+export function formatDisplayPathForHomes(
+  targetPath: string,
+  homeDirs: readonly string[],
+): string {
+  for (const homeDir of homeDirs) {
+    if (homeDir.length === 0) {
+      continue;
+    }
+    const formatted = formatDisplayPath(targetPath, homeDir);
+    if (formatted !== targetPath) {
+      return formatted;
+    }
+  }
+  return targetPath;
+}
