@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createIpcError, extractIpcErrorCode } from '../../shared/ipcChannels.js';
+import type { ModelPriceEntry } from '../../shared/modelPricing.js';
 import { redactSensitivePayload, redactText } from '../../shared/redact.js';
 import type {
   Bot,
@@ -13,12 +14,15 @@ import type {
   SubagentTaskNode,
   SubagentTreeFilter,
   TokenUsageMetric,
+  TracePageQuery,
+  TracePageResult,
 } from '../../shared/types/pots.js';
 import { LocalHostOpsManager } from '../ops/hostOps.js';
 import { assertValidFolderId, expandLocalHome, safeRealpath } from '../safetyGuard.js';
 import {
   collectLocalBotDetail,
   collectLocalBotTokensMetric,
+  collectLocalBotTracePage,
   collectLocalConversationPage,
   collectLocalHostSnapshot,
   collectLocalSubagentSession,
@@ -49,6 +53,7 @@ export type RemoteWorkerRequest =
       readonly potsHome: string;
       readonly activeRestartFolderIds?: readonly string[];
       readonly now?: number;
+      readonly pricingOverrides?: Readonly<Record<string, ModelPriceEntry>>;
     }
   | {
       readonly op: 'bot-detail';
@@ -57,6 +62,7 @@ export type RemoteWorkerRequest =
       readonly folderId: string;
       readonly botId: string;
       readonly now?: number;
+      readonly pricingOverrides?: Readonly<Record<string, ModelPriceEntry>>;
     }
   | {
       readonly op: 'conversation-page';
@@ -65,6 +71,17 @@ export type RemoteWorkerRequest =
       readonly folderId: string;
       readonly botId: string;
       readonly query?: ConversationPageQuery;
+      readonly pricingOverrides?: Readonly<Record<string, ModelPriceEntry>>;
+    }
+  | {
+      readonly op: 'trace-page';
+      readonly hostId: string;
+      readonly potsHome: string;
+      readonly folderId: string;
+      readonly botId: string;
+      readonly query?: TracePageQuery;
+      readonly now?: number;
+      readonly pricingOverrides?: Readonly<Record<string, ModelPriceEntry>>;
     }
   | {
       readonly op: 'subagent-tree';
@@ -74,6 +91,7 @@ export type RemoteWorkerRequest =
       readonly botId: string;
       readonly filter?: SubagentTreeFilter;
       readonly now?: number;
+      readonly pricingOverrides?: Readonly<Record<string, ModelPriceEntry>>;
     }
   | {
       readonly op: 'subagent-session';
@@ -83,11 +101,13 @@ export type RemoteWorkerRequest =
       readonly botId: string;
       readonly childId: string;
       readonly now?: number;
+      readonly pricingOverrides?: Readonly<Record<string, ModelPriceEntry>>;
     }
   | {
       readonly op: 'tokens';
       readonly potsHome: string;
       readonly now?: number;
+      readonly pricingOverrides?: Readonly<Record<string, ModelPriceEntry>>;
     }
   | {
       readonly op: 'restart-bot';
@@ -133,6 +153,10 @@ export interface RemoteBotDetailPayload {
 
 export interface RemoteConversationPagePayload {
   readonly page: ConversationPageDetail;
+}
+
+export interface RemoteTracePagePayload {
+  readonly page: TracePageResult;
 }
 
 export interface RemoteSubagentTreePayload {
@@ -258,6 +282,7 @@ async function dispatchRequest(request: RemoteWorkerRequest, homeDir: string): P
         homeDir,
         activeRestartFolderKeys,
         allocateBotId: (_hostId, folderId) => folderId,
+        pricingCatalog: request.pricingOverrides,
         now: request.now ?? Date.now(),
       });
       const result: RemoteSnapshotPayload = {
@@ -280,6 +305,7 @@ async function dispatchRequest(request: RemoteWorkerRequest, homeDir: string): P
       const detail = await collectLocalBotDetail({
         descriptor,
         homeDir,
+        pricingCatalog: request.pricingOverrides,
         now: request.now ?? Date.now(),
       });
       const result: RemoteBotDetailPayload = {
@@ -298,8 +324,26 @@ async function dispatchRequest(request: RemoteWorkerRequest, homeDir: string): P
       const page = await collectLocalConversationPage({
         descriptor,
         query: request.query ?? {},
+        pricingCatalog: request.pricingOverrides,
       });
       const result: RemoteConversationPagePayload = { page };
+      return result;
+    }
+
+    case 'trace-page': {
+      const descriptor = buildDescriptor({
+        hostId: request.hostId,
+        potsHome,
+        folderId: request.folderId,
+        botId: request.botId,
+      });
+      const page = collectLocalBotTracePage({
+        descriptor,
+        query: request.query ?? {},
+        pricingCatalog: request.pricingOverrides,
+        now: request.now ?? Date.now(),
+      });
+      const result: RemoteTracePagePayload = { page };
       return result;
     }
 
@@ -314,6 +358,7 @@ async function dispatchRequest(request: RemoteWorkerRequest, homeDir: string): P
         descriptor,
         homeDir,
         filter: request.filter ?? {},
+        pricingCatalog: request.pricingOverrides,
         now: request.now ?? Date.now(),
       });
       const result: RemoteSubagentTreePayload = { nodes };
@@ -331,6 +376,7 @@ async function dispatchRequest(request: RemoteWorkerRequest, homeDir: string): P
         descriptor,
         childId: request.childId,
         homeDir,
+        pricingCatalog: request.pricingOverrides,
         now: request.now ?? Date.now(),
       });
       const result: RemoteSubagentSessionPayload = { session };
@@ -340,19 +386,24 @@ async function dispatchRequest(request: RemoteWorkerRequest, homeDir: string): P
     case 'tokens': {
       const now = request.now ?? Date.now();
       const folderIds = fs.existsSync(potsHome) ? listBotFolderIds(potsHome) : [];
-      const metrics = folderIds.map((folderId) =>
-        collectLocalBotTokensMetric({
+      const byBot: Record<string, TokenUsageMetric> = {};
+      const metrics: TokenUsageMetric[] = [];
+      for (const folderId of folderIds) {
+        const metric = collectLocalBotTokensMetric({
           descriptor: buildDescriptor({
             hostId: 'ssh',
             potsHome,
             folderId,
             botId: folderId,
           }),
+          pricingCatalog: request.pricingOverrides,
           now,
-        }),
-      );
+        });
+        byBot[folderId] = metric;
+        metrics.push(metric);
+      }
       const result: RemoteTokensPayload = {
-        metric: mergeTokenUsageMetrics(metrics),
+        metric: mergeTokenUsageMetrics(metrics, byBot),
       };
       return result;
     }

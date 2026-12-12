@@ -7,6 +7,7 @@ import type {
   PotsHostAdapter,
   SshConnectionInput,
   SubagentTreeFilter,
+  TracePageQuery,
 } from '../shared/types/pots.js';
 
 const potsApi: PotsHostAdapter = {
@@ -17,6 +18,8 @@ const potsApi: PotsHostAdapter = {
   getBotDetail: (botId: string) => ipcRenderer.invoke(POTS_IPC_CHANNELS.BOT_GET_DETAIL, botId),
   getConversationPageDetail: (botId: string, query?: ConversationPageQuery) =>
     ipcRenderer.invoke(POTS_IPC_CHANNELS.BOT_GET_CONVERSATION_PAGE, botId, query),
+  getBotTracePage: (botId: string, query?: TracePageQuery) =>
+    ipcRenderer.invoke(POTS_IPC_CHANNELS.BOT_GET_TRACE_PAGE, botId, query),
   getSubagentTree: (botId: string, filter?: SubagentTreeFilter) =>
     ipcRenderer.invoke(POTS_IPC_CHANNELS.BOT_GET_SUBAGENT_TREE, botId, filter),
   getSubagentSessionDetail: (botId: string, childId: string) =>

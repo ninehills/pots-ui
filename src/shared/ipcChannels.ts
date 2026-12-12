@@ -9,6 +9,7 @@ export const POTS_IPC_CHANNELS = {
   CHANNEL_GET_OVERVIEW: 'pots:channel:get-overview',
   BOT_GET_DETAIL: 'pots:bot:get-detail',
   BOT_GET_CONVERSATION_PAGE: 'pots:bot:get-conversation-page',
+  BOT_GET_TRACE_PAGE: 'pots:bot:get-trace-page',
   BOT_GET_SUBAGENT_TREE: 'pots:bot:get-subagent-tree',
   BOT_GET_SUBAGENT_SESSION: 'pots:bot:get-subagent-session',
   HOST_SCAN_LOCAL: 'pots:host:scan-local',
@@ -26,6 +27,7 @@ export type PotsIpcChannel = (typeof POTS_IPC_CHANNELS)[keyof typeof POTS_IPC_CH
 export type PotsIpcErrorCode =
   | 'ERR_NOT_FOUND'
   | 'ERR_INVALID_INPUT'
+  | 'ERR_IPC_UNAVAILABLE'
   | 'ERR_SQLITE_BUSY'
   | 'ERR_SQLITE_CORRUPT'
   | 'ERR_SSH_AUTH'
@@ -38,6 +40,7 @@ export type PotsIpcErrorCode =
 const IPC_ERROR_CODE_SET: ReadonlySet<string> = new Set<PotsIpcErrorCode>([
   'ERR_NOT_FOUND',
   'ERR_INVALID_INPUT',
+  'ERR_IPC_UNAVAILABLE',
   'ERR_SQLITE_BUSY',
   'ERR_SQLITE_CORRUPT',
   'ERR_SSH_AUTH',

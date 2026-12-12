@@ -5,6 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createIpcError } from '../../shared/ipcChannels.js';
+import type { ModelPriceEntry } from '../../shared/modelPricing.js';
 import {
   formatDisplayPath,
   formatSecretRef,
@@ -31,6 +32,8 @@ import type {
   SubagentTreeFilter,
   ThinkingLevel,
   TokenUsageMetric,
+  TracePageQuery,
+  TracePageResult,
 } from '../../shared/types/pots.js';
 import { expandLocalHome, safeRealpath } from '../safetyGuard.js';
 import {
@@ -40,6 +43,7 @@ import {
   readBotSubagentSession,
   readBotSubagentTree,
   readBotTokensMetric,
+  readBotTracePage,
   type LiveControlChild,
   type LiveControlContext,
   type RawChannelEventFact,
@@ -894,6 +898,7 @@ export async function collectLocalHostSnapshot(params: {
   readonly homeDir: string;
   readonly activeRestartFolderKeys: ReadonlySet<string>;
   readonly allocateBotId: (hostId: string, folderId: string) => string;
+  readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
   readonly now: number;
 }): Promise<LocalHostCollectionResult> {
   recoverOrphanedRestartingFolders(params.potsHome, params.activeRestartFolderKeys);
@@ -946,12 +951,16 @@ export async function collectLocalHostSnapshot(params: {
       liveStatus,
     });
 
+    const controlChildrenLoaded = liveChildrenPayload !== undefined;
     const overview = readBotSqliteOverview({
       dbPath,
       botId,
       botModel: parsedDef.model,
       botThinking: parsedDef.thinking,
       liveChildren: liveChildrenPayload?.children,
+      controlChildrenLoaded,
+      gatewayRunning: gw.running,
+      pricingCatalog: params.pricingCatalog,
       now: params.now,
     });
 
@@ -1009,7 +1018,9 @@ export async function collectLocalHostSnapshot(params: {
         pageIndex: overview.pageIndex,
         ...(overview.lastTurnPageAt !== undefined ? { lastTurnPageAt: overview.lastTurnPageAt } : {}),
       },
-      activeChildrenCount: liveStatus?.children ?? overview.activeChildrenCount,
+      activeChildrenCount: controlChildrenLoaded
+        ? overview.activeChildrenCount
+        : (liveStatus?.children ?? overview.activeChildrenCount),
       totalSubagentsCount: overview.totalSubagentsCount,
       pendingTimersCount: overview.pendingTimersCount,
       tokenSummary24h: overview.tokenSummary24h,
@@ -1081,6 +1092,7 @@ export async function collectLocalHostSnapshot(params: {
 export async function collectLocalBotDetail(params: {
   readonly descriptor: LocalBotDescriptor;
   readonly homeDir: string;
+  readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
   readonly now: number;
 }): Promise<{
   readonly bundle: Omit<BotDetailBundle, 'interBotMessages'>;
@@ -1091,6 +1103,7 @@ export async function collectLocalBotDetail(params: {
     throw createIpcError('ERR_NOT_FOUND', `未找到 Bot 目录: ${params.descriptor.botId}`);
   }
 
+  const gw = inspectGatewayProcess(params.descriptor.potsHome);
   const socketPath = resolveControlSocketPath(params.descriptor.botDir);
   const [liveStatus, liveContext, liveChildrenPayload] = await Promise.all([
     probeControlSocketGet<LiveControlStatus>(socketPath, '/status', CONTROL_HTTP_TIMEOUT_MS),
@@ -1120,7 +1133,10 @@ export async function collectLocalBotDetail(params: {
     currentNotesMd: parsedDef.configBundle.notesMd,
     liveContext,
     liveChildren: liveChildrenPayload?.children,
+    controlChildrenLoaded: liveChildrenPayload !== undefined,
+    gatewayRunning: gw.running,
     liveModelHold: extractLiveModelHold(liveStatus),
+    pricingCatalog: params.pricingCatalog,
     now: params.now,
   });
 
@@ -1129,6 +1145,7 @@ export async function collectLocalBotDetail(params: {
       liveSession: sqliteData.liveSession,
       history: sqliteData.history,
       traces: sqliteData.traces,
+      traceSummary: sqliteData.traceSummary,
       tokenUsage: sqliteData.tokenUsage,
       config: parsedDef.configBundle,
       channelPlaces: sqliteData.channelPlaces,
@@ -1144,6 +1161,7 @@ export async function collectLocalBotDetail(params: {
 export async function collectLocalConversationPage(params: {
   readonly descriptor: LocalBotDescriptor;
   readonly query: ConversationPageQuery;
+  readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
 }): Promise<ConversationPageDetail> {
   if (!fs.existsSync(params.descriptor.botDir)) {
     throw createIpcError('ERR_NOT_FOUND', `未找到 Bot 目录: ${params.descriptor.botId}`);
@@ -1161,6 +1179,25 @@ export async function collectLocalConversationPage(params: {
     currentNotesMd,
     liveContext,
     query: params.query,
+    pricingCatalog: params.pricingCatalog,
+  });
+}
+
+export function collectLocalBotTracePage(params: {
+  readonly descriptor: LocalBotDescriptor;
+  readonly query: TracePageQuery;
+  readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
+  readonly now: number;
+}): TracePageResult {
+  if (!fs.existsSync(params.descriptor.botDir)) {
+    throw createIpcError('ERR_NOT_FOUND', `未找到 Bot 目录: ${params.descriptor.botId}`);
+  }
+  return readBotTracePage({
+    dbPath: params.descriptor.dbPath,
+    botId: params.descriptor.botId,
+    query: params.query,
+    now: params.now,
+    pricingCatalog: params.pricingCatalog,
   });
 }
 
@@ -1168,11 +1205,13 @@ export async function collectLocalSubagentTree(params: {
   readonly descriptor: LocalBotDescriptor;
   readonly homeDir: string;
   readonly filter: SubagentTreeFilter;
+  readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
   readonly now: number;
 }): Promise<readonly SubagentTaskNode[]> {
   if (!fs.existsSync(params.descriptor.botDir)) {
     throw createIpcError('ERR_NOT_FOUND', `未找到 Bot 目录: ${params.descriptor.botId}`);
   }
+  const gw = inspectGatewayProcess(params.descriptor.potsHome);
   const socketPath = resolveControlSocketPath(params.descriptor.botDir);
   const [liveStatus, liveChildrenPayload] = await Promise.all([
     probeControlSocketGet<LiveControlStatus>(socketPath, '/status', CONTROL_HTTP_TIMEOUT_MS),
@@ -1196,6 +1235,9 @@ export async function collectLocalSubagentTree(params: {
     botModel: parsedDef.model,
     botThinking: parsedDef.thinking,
     liveChildren: liveChildrenPayload?.children,
+    controlChildrenLoaded: liveChildrenPayload !== undefined,
+    gatewayRunning: gw.running,
+    pricingCatalog: params.pricingCatalog,
     filter: params.filter,
     now: params.now,
   });
@@ -1205,11 +1247,13 @@ export async function collectLocalSubagentSession(params: {
   readonly descriptor: LocalBotDescriptor;
   readonly childId: string;
   readonly homeDir: string;
+  readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
   readonly now: number;
 }): Promise<SubagentSessionDetail> {
   if (!fs.existsSync(params.descriptor.botDir)) {
     throw createIpcError('ERR_NOT_FOUND', `未找到 Bot 目录: ${params.descriptor.botId}`);
   }
+  const gw = inspectGatewayProcess(params.descriptor.potsHome);
   const socketPath = resolveControlSocketPath(params.descriptor.botDir);
   const [liveStatus, liveChildrenPayload] = await Promise.all([
     probeControlSocketGet<LiveControlStatus>(socketPath, '/status', CONTROL_HTTP_TIMEOUT_MS),
@@ -1235,17 +1279,22 @@ export async function collectLocalSubagentSession(params: {
     botModel: parsedDef.model,
     botThinking: parsedDef.thinking,
     liveChildren: liveChildrenPayload?.children,
+    controlChildrenLoaded: liveChildrenPayload !== undefined,
+    gatewayRunning: gw.running,
+    pricingCatalog: params.pricingCatalog,
     now: params.now,
   });
 }
 
 export function collectLocalBotTokensMetric(params: {
   readonly descriptor: LocalBotDescriptor;
+  readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
   readonly now: number;
 }): TokenUsageMetric {
   return readBotTokensMetric({
     dbPath: params.descriptor.dbPath,
     botId: params.descriptor.botId,
     now: params.now,
+    pricingCatalog: params.pricingCatalog,
   });
 }

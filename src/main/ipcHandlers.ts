@@ -25,10 +25,13 @@ import type {
   SubagentTreeFilter,
   TokenUsageMetric,
   TopologyEdge,
+  TracePageQuery,
+  TracePageResult,
 } from '../shared/types/pots.js';
 import {
   collectLocalBotDetail,
   collectLocalBotTokensMetric,
+  collectLocalBotTracePage,
   collectLocalConversationPage,
   collectLocalHostSnapshot,
   collectLocalSubagentSession,
@@ -43,6 +46,7 @@ import {
   type RawWakeSourceFact,
 } from './collectors/sqliteReader.js';
 import {
+  collectSshBotTracePage,
   collectSshHostSnapshot,
   collectSshHostTokensMetric,
   collectSshRemoteBotDetail,
@@ -67,6 +71,7 @@ import {
   buildClusterTopology,
 } from './collectors/topologyBuilder.js';
 import { LocalHostOpsManager } from './ops/hostOps.js';
+import { ModelPricingService } from './pricing/modelPricingService.js';
 import { RuntimeConfigStore } from './runtimeConfig.js';
 import { assertMutablePotsHome } from './safetyGuard.js';
 
@@ -127,17 +132,10 @@ function parseRuntimeConfigPatch(raw: unknown): AppRuntimeConfigPatch {
     throw createIpcError('ERR_INVALID_INPUT', '配置更新参数必须为对象');
   }
   const patch: {
-    mode?: AppRuntimeConfigPatch['mode'];
     localPotsHomes?: readonly string[];
     pollIntervalMs?: number;
   } = {};
 
-  if (rec.mode !== undefined) {
-    if (rec.mode !== 'real' && rec.mode !== 'demo') {
-      throw createIpcError('ERR_INVALID_INPUT', 'mode 仅允许为 real 或 demo');
-    }
-    patch.mode = rec.mode;
-  }
   if (rec.localPotsHomes !== undefined) {
     if (!Array.isArray(rec.localPotsHomes) || rec.localPotsHomes.some((v) => typeof v !== 'string')) {
       throw createIpcError('ERR_INVALID_INPUT', 'localPotsHomes 必须为字符串数组');
@@ -207,6 +205,30 @@ function parseConversationPageQuery(raw: unknown): ConversationPageQuery {
   };
 }
 
+function parseTracePageQuery(raw: unknown): TracePageQuery {
+  if (raw === undefined || raw === null) {
+    return {};
+  }
+  const rec = asRecord(raw);
+  if (!rec) {
+    throw createIpcError('ERR_INVALID_INPUT', '追踪分页查询参数必须为对象');
+  }
+  const status = rec.status;
+  if (status !== undefined && status !== 'all' && status !== 'error') {
+    throw createIpcError('ERR_INVALID_INPUT', 'status 仅允许为 all 或 error');
+  }
+  return {
+    ...(typeof rec.page === 'number' && Number.isFinite(rec.page) ? { page: rec.page } : {}),
+    ...(typeof rec.pageSize === 'number' && Number.isFinite(rec.pageSize)
+      ? { pageSize: rec.pageSize }
+      : {}),
+    ...(typeof rec.reason === 'string' ? { reason: rec.reason } : {}),
+    ...(status ? { status } : {}),
+    ...(typeof rec.searchQuery === 'string' ? { searchQuery: rec.searchQuery } : {}),
+    ...(typeof rec.focusTraceId === 'string' ? { focusTraceId: rec.focusTraceId } : {}),
+  };
+}
+
 function parseSubagentTreeFilter(raw: unknown): SubagentTreeFilter {
   if (raw === undefined || raw === null) {
     return {};
@@ -228,6 +250,7 @@ function parseSubagentTreeFilter(raw: unknown): SubagentTreeFilter {
 export class PotsBackendService implements PotsHostAdapter {
   private readonly runtimeStore: RuntimeConfigStore;
   private readonly sshStore: SshHostStore;
+  private readonly pricingService: ModelPricingService;
   private readonly opsManager = new LocalHostOpsManager();
   private readonly env: NodeJS.ProcessEnv;
   private readonly homeDir: string;
@@ -252,6 +275,18 @@ export class PotsBackendService implements PotsHostAdapter {
       homeDir: options.homeDir,
     });
     this.sshStore = new SshHostStore(options.userDataDir);
+    this.pricingService = new ModelPricingService({
+      userDataDir: options.userDataDir,
+      env: options.env,
+    });
+  }
+
+  getPricingService(): ModelPricingService {
+    return this.pricingService;
+  }
+
+  dispose(): void {
+    this.pricingService.dispose();
   }
 
   private sshContext(): SshCollectorContext {
@@ -259,6 +294,7 @@ export class PotsBackendService implements PotsHostAdapter {
       env: this.env,
       homeDir: this.homeDir,
       timeoutMs: this.sshTimeoutMs,
+      pricingCatalog: this.pricingService.getDynamicCatalogSnapshot(),
     };
   }
 
@@ -287,6 +323,7 @@ export class PotsBackendService implements PotsHostAdapter {
       return `${hostId}:${folderId}`;
     };
 
+    const pricingCatalog = this.pricingService.getDynamicCatalogSnapshot();
     const localResultsPromise = Promise.all(
       localHomes.map((home) =>
         collectLocalHostSnapshot({
@@ -295,6 +332,7 @@ export class PotsBackendService implements PotsHostAdapter {
           homeDir: this.homeDir,
           activeRestartFolderKeys: this.opsManager.getActiveRestartFolderKeys(),
           allocateBotId: (_h, f) => f,
+          pricingCatalog,
           now,
         }),
       ),
@@ -420,11 +458,13 @@ export class PotsBackendService implements PotsHostAdapter {
 
   async getBotDetail(botId: string): Promise<BotDetailBundle> {
     const state = await this.ensureClusterState();
+    const pricingCatalog = this.pricingService.getDynamicCatalogSnapshot();
     const localDesc = state.localBotById.get(botId);
     if (localDesc) {
       const detail = await collectLocalBotDetail({
         descriptor: localDesc,
         homeDir: this.homeDir,
+        pricingCatalog,
         now: Date.now(),
       });
       const interBotMessages = state.interBotMessages.filter(
@@ -462,11 +502,13 @@ export class PotsBackendService implements PotsHostAdapter {
     query?: ConversationPageQuery,
   ): Promise<ConversationPageDetail> {
     const state = await this.ensureClusterState();
+    const pricingCatalog = this.pricingService.getDynamicCatalogSnapshot();
     const localDesc = state.localBotById.get(botId);
     if (localDesc) {
       return collectLocalConversationPage({
         descriptor: localDesc,
         query: query ?? {},
+        pricingCatalog,
       });
     }
     const remoteRef = state.remoteBotById.get(botId);
@@ -482,17 +524,45 @@ export class PotsBackendService implements PotsHostAdapter {
     throw createIpcError('ERR_NOT_FOUND', `未找到 Bot 会话: ${botId}`);
   }
 
+  async getBotTracePage(botId: string, query?: TracePageQuery): Promise<TracePageResult> {
+    const state = await this.ensureClusterState();
+    const pricingCatalog = this.pricingService.getDynamicCatalogSnapshot();
+    const localDesc = state.localBotById.get(botId);
+    if (localDesc) {
+      return collectLocalBotTracePage({
+        descriptor: localDesc,
+        query: query ?? {},
+        pricingCatalog,
+        now: Date.now(),
+      });
+    }
+    const remoteRef = state.remoteBotById.get(botId);
+    if (remoteRef) {
+      return collectSshBotTracePage({
+        record: remoteRef.record,
+        folderId: remoteRef.folderId,
+        botId: remoteRef.botId,
+        query: query ?? {},
+        context: this.sshContext(),
+        now: Date.now(),
+      });
+    }
+    throw createIpcError('ERR_NOT_FOUND', `未找到 Bot 追踪记录: ${botId}`);
+  }
+
   async getSubagentTree(
     botId: string,
     filter?: SubagentTreeFilter,
   ): Promise<readonly SubagentTaskNode[]> {
     const state = await this.ensureClusterState();
+    const pricingCatalog = this.pricingService.getDynamicCatalogSnapshot();
     const localDesc = state.localBotById.get(botId);
     if (localDesc) {
       return collectLocalSubagentTree({
         descriptor: localDesc,
         homeDir: this.homeDir,
         filter: filter ?? {},
+        pricingCatalog,
         now: Date.now(),
       });
     }
@@ -512,12 +582,14 @@ export class PotsBackendService implements PotsHostAdapter {
 
   async getSubagentSessionDetail(botId: string, childId: string): Promise<SubagentSessionDetail> {
     const state = await this.ensureClusterState();
+    const pricingCatalog = this.pricingService.getDynamicCatalogSnapshot();
     const localDesc = state.localBotById.get(botId);
     if (localDesc) {
       return collectLocalSubagentSession({
         descriptor: localDesc,
         childId,
         homeDir: this.homeDir,
+        pricingCatalog,
         now: Date.now(),
       });
     }
@@ -550,6 +622,7 @@ export class PotsBackendService implements PotsHostAdapter {
     const placesByBotId = new Map<string, readonly ChannelPlaceItem[]>();
     const messagesByBotId = new Map<string, readonly ChannelMessage[]>();
 
+    const pricingCatalog = this.pricingService.getDynamicCatalogSnapshot();
     await Promise.all(
       channel.connectedBotIds.map(async (botId) => {
         const localDesc = state.localBotById.get(botId);
@@ -558,6 +631,7 @@ export class PotsBackendService implements PotsHostAdapter {
             const detail = await collectLocalBotDetail({
               descriptor: localDesc,
               homeDir: this.homeDir,
+              pricingCatalog,
               now: Date.now(),
             });
             placesByBotId.set(botId, detail.bundle.channelPlaces);
@@ -598,29 +672,46 @@ export class PotsBackendService implements PotsHostAdapter {
   async getGlobalTokensMetric(): Promise<TokenUsageMetric> {
     const state = await this.ensureClusterState();
     const now = Date.now();
+    const pricingCatalog = this.pricingService.getDynamicCatalogSnapshot();
     const metrics: TokenUsageMetric[] = [];
+    const byBot: Record<string, TokenUsageMetric> = {};
     for (const desc of state.localBotById.values()) {
-      metrics.push(collectLocalBotTokensMetric({ descriptor: desc, now }));
+      const botMetric = collectLocalBotTokensMetric({
+        descriptor: desc,
+        pricingCatalog,
+        now,
+      });
+      metrics.push(botMetric);
+      byBot[desc.botId] = botMetric;
     }
     const remoteMetrics = await Promise.all(
       [...state.remoteHostById.values()].map(async (record) => {
         try {
-          return await collectSshHostTokensMetric({
+          const metric = await collectSshHostTokensMetric({
             record,
             context: this.sshContext(),
             now,
           });
+          return { record, metric };
         } catch {
           return undefined;
         }
       }),
     );
-    for (const metric of remoteMetrics) {
-      if (metric) {
-        metrics.push(metric);
+    for (const entry of remoteMetrics) {
+      if (!entry) continue;
+      metrics.push(entry.metric);
+      if (entry.metric.byBot) {
+        for (const [folderId, botMetric] of Object.entries(entry.metric.byBot)) {
+          const matchedRemote = [...state.remoteBotById.values()].find(
+            (ref) => ref.record.id === entry.record.id && ref.folderId === folderId,
+          );
+          const mappedBotId = matchedRemote?.botId ?? folderId;
+          byBot[mappedBotId] = botMetric;
+        }
       }
     }
-    return mergeTokenUsageMetrics(metrics);
+    return mergeTokenUsageMetrics(metrics, byBot);
   }
 
   async getSshCandidates(): Promise<readonly SshCandidateHost[]> {
@@ -843,6 +934,15 @@ export function registerPotsIpcHandlers(params: {
       service.getConversationPageDetail(
         requireNonEmptyString(botId, 'botId'),
         parseConversationPageQuery(query),
+      ),
+  );
+
+  ipcMain.handle(
+    POTS_IPC_CHANNELS.BOT_GET_TRACE_PAGE,
+    async (_event, botId: unknown, query: unknown) =>
+      service.getBotTracePage(
+        requireNonEmptyString(botId, 'botId'),
+        parseTracePageQuery(query),
       ),
   );
 

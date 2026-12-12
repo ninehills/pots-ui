@@ -8,6 +8,7 @@ import {
   isPotsIpcErrorCode,
   type PotsIpcErrorCode,
 } from '../../shared/ipcChannels.js';
+import type { ModelPriceEntry } from '../../shared/modelPricing.js';
 import { redactSensitivePayload } from '../../shared/redact.js';
 import type {
   Bot,
@@ -22,6 +23,8 @@ import type {
   SubagentTaskNode,
   SubagentTreeFilter,
   TokenUsageMetric,
+  TracePageQuery,
+  TracePageResult,
 } from '../../shared/types/pots.js';
 import {
   assertMutablePotsHome,
@@ -41,6 +44,7 @@ import type {
   RemoteSubagentSessionPayload,
   RemoteSubagentTreePayload,
   RemoteTokensPayload,
+  RemoteTracePagePayload,
   RemoteWorkerRequest,
 } from './sshRemoteWorker.js';
 import type {
@@ -61,6 +65,7 @@ const DIST_ROOT_DIR = path.resolve(CURRENT_DIR, '../..');
 
 const COMPILED_WORKER_FILES: readonly string[] = [
   'shared/ipcChannels.js',
+  'shared/modelPricing.js',
   'shared/redact.js',
   'main/safetyGuard.js',
   'main/collectors/sqliteReader.js',
@@ -87,6 +92,7 @@ export interface SshCollectorContext {
   readonly env: NodeJS.ProcessEnv;
   readonly homeDir: string;
   readonly timeoutMs: number;
+  readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
 }
 
 export interface SshHostSnapshotResult {
@@ -606,6 +612,7 @@ export async function collectSshHostSnapshot(params: {
     potsHome: params.record.potsHome,
     activeRestartFolderIds,
     now: params.now,
+    ...(params.context.pricingCatalog ? { pricingOverrides: params.context.pricingCatalog } : {}),
   });
 
   const outcome = await executeSshScript({
@@ -726,6 +733,7 @@ export async function collectSshRemoteBotDetail(params: {
       folderId: params.folderId,
       botId: params.botId,
       now: params.now,
+      ...(params.context.pricingCatalog ? { pricingOverrides: params.context.pricingCatalog } : {}),
     },
     context: params.context,
     fallbackErrorCode: 'ERR_NOT_FOUND',
@@ -751,10 +759,39 @@ export async function collectSshRemoteConversationPage(params: {
       folderId: params.folderId,
       botId: params.botId,
       query: params.query,
+      ...(params.context.pricingCatalog ? { pricingOverrides: params.context.pricingCatalog } : {}),
     },
     context: params.context,
     fallbackErrorCode: 'ERR_NOT_FOUND',
     actionLabel: `获取 Bot ${params.botId} 会话分页`,
+  });
+  return result.page;
+}
+
+export async function collectSshBotTracePage(params: {
+  readonly record: PersistedSshHostRecord;
+  readonly folderId: string;
+  readonly botId: string;
+  readonly query: TracePageQuery;
+  readonly context: SshCollectorContext;
+  readonly now: number;
+}): Promise<TracePageResult> {
+  assertValidFolderId(params.folderId);
+  const { result } = await invokeRemoteWorker<RemoteTracePagePayload>({
+    input: toSshConnectionInput(params.record),
+    request: {
+      op: 'trace-page',
+      hostId: params.record.id,
+      potsHome: params.record.potsHome,
+      folderId: params.folderId,
+      botId: params.botId,
+      query: params.query,
+      now: params.now,
+      ...(params.context.pricingCatalog ? { pricingOverrides: params.context.pricingCatalog } : {}),
+    },
+    context: params.context,
+    fallbackErrorCode: 'ERR_NOT_FOUND',
+    actionLabel: `获取 Bot ${params.botId} 追踪分页`,
   });
   return result.page;
 }
@@ -778,6 +815,7 @@ export async function collectSshRemoteSubagentTree(params: {
       botId: params.botId,
       filter: params.filter,
       now: params.now,
+      ...(params.context.pricingCatalog ? { pricingOverrides: params.context.pricingCatalog } : {}),
     },
     context: params.context,
     fallbackErrorCode: 'ERR_NOT_FOUND',
@@ -805,6 +843,7 @@ export async function collectSshRemoteSubagentSession(params: {
       botId: params.botId,
       childId: params.childId,
       now: params.now,
+      ...(params.context.pricingCatalog ? { pricingOverrides: params.context.pricingCatalog } : {}),
     },
     context: params.context,
     fallbackErrorCode: 'ERR_NOT_FOUND',
@@ -824,6 +863,7 @@ export async function collectSshHostTokensMetric(params: {
       op: 'tokens',
       potsHome: params.record.potsHome,
       now: params.now,
+      ...(params.context.pricingCatalog ? { pricingOverrides: params.context.pricingCatalog } : {}),
     },
     context: params.context,
     fallbackErrorCode: 'ERR_SSH_REMOTE_NODE',

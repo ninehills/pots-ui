@@ -1,6 +1,13 @@
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { createIpcError } from '../../shared/ipcChannels.js';
+import {
+  calculateTokenUsageCost,
+  mergeCostSources,
+  resolveModelBillingKind,
+  roundMicroUsd,
+  type ModelPriceEntry,
+} from '../../shared/modelPricing.js';
 import { redactJsonText, redactSensitivePayload, redactText } from '../../shared/redact.js';
 import type {
   ActiveChildTask,
@@ -21,6 +28,7 @@ import type {
   ConversationPageQuery,
   ConversationPageSegment,
   ConversationToolCallDetail,
+  CostSource,
   DurableRawTaskStatus,
   DurableTaskRecordItem,
   EntryTokenUsageDetail,
@@ -40,6 +48,10 @@ import type {
   ThinkingLevel,
   TokenUsageBucket,
   TokenUsageMetric,
+  TracePageQuery,
+  TracePageResult,
+  TraceReasonCount,
+  TraceSummary,
   WakeDecision,
 } from '../../shared/types/pots.js';
 
@@ -88,33 +100,54 @@ export interface LiveControlContext {
   };
 }
 
+export interface LiveControlChildCall {
+  readonly id?: string;
+  readonly tool?: string;
+  readonly name?: string;
+  readonly command?: string;
+  readonly summary?: string;
+  readonly preview?: string;
+  readonly since?: number;
+  readonly output?: string | { readonly line?: string; readonly at?: number };
+  readonly lastOutput?: string;
+  readonly lastOutputAt?: number;
+  readonly inner?: LiveControlChildActivity;
+}
+
+export interface LiveControlChildActivity {
+  readonly calls?: readonly LiveControlChildCall[];
+  readonly compacting?: boolean;
+  readonly model?: {
+    readonly provider?: string;
+    readonly id?: string;
+    readonly thinking?: string;
+    readonly retry?: { readonly count?: number; readonly at: number; readonly error: string };
+  };
+  readonly waiting?:
+    | number
+    | {
+        readonly children?: readonly string[];
+        readonly any?: boolean;
+        readonly until?: number;
+      };
+}
+
 export interface LiveControlChild {
   readonly id: string;
-  readonly title?: string;
   readonly conversationId?: string | number;
   readonly parent?: string;
+  readonly title?: string;
   readonly place?: string;
   readonly routine?: string;
   readonly model?: string;
   readonly thinking?: string;
   readonly startedAt?: number;
+  readonly since?: number;
   readonly endedAt?: number;
   readonly stoppedAt?: number;
-  readonly since?: number;
-  readonly activity?: {
-    readonly calls?: readonly {
-      readonly tool?: string;
-      readonly name?: string;
-      readonly command?: string;
-      readonly summary?: string;
-      readonly since?: number;
-      readonly output?: string;
-      readonly lastOutput?: string;
-      readonly lastOutputAt?: number;
-    }[];
-    readonly model?: Record<string, unknown>;
-    readonly waiting?: number;
-  };
+  readonly failed?: string;
+  readonly waitingMessages?: number;
+  readonly activity?: LiveControlChildActivity | null;
 }
 
 export interface RawPlaceTrafficFact {
@@ -127,6 +160,8 @@ export interface RawPlaceTrafficFact {
   readonly wakes1h: number;
   readonly messages24h: number;
   readonly wakes24h: number;
+  readonly totalMessages: number;
+  readonly lastMessageAt: number | null;
   readonly lastActiveAt: number;
 }
 
@@ -170,6 +205,7 @@ export interface BotSqliteOverview {
     readonly cacheWriteTokens: number;
     readonly outputTokens: number;
     readonly costUsd: number;
+    readonly costSource?: CostSource;
     readonly requestsCount: number;
   };
   readonly placeFacts: readonly RawPlaceTrafficFact[];
@@ -181,6 +217,7 @@ export interface BotSqliteDetailData {
   readonly liveSession: LiveSession;
   readonly history: ConversationHistory;
   readonly traces: readonly SpanTrace[];
+  readonly traceSummary: TraceSummary;
   readonly tokenUsage: TokenUsageMetric;
   readonly channelPlaces: readonly ChannelPlaceItem[];
   readonly channelMessages: readonly ChannelMessage[];
@@ -895,7 +932,11 @@ function readConversationSubmissions(
   return rows.map(mapSubmissionRow);
 }
 
-function parseUsageDetail(rawUsage: unknown): EntryTokenUsageDetail | undefined {
+function parseUsageDetail(
+  rawUsage: unknown,
+  model?: string,
+  pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>,
+): EntryTokenUsageDetail | undefined {
   const usage = asRecord(rawUsage);
   if (!usage) {
     return undefined;
@@ -908,7 +949,17 @@ function parseUsageDetail(rawUsage: unknown): EntryTokenUsageDetail | undefined 
   const reasoningTokens = asNumber(usage.reasoning);
   const totalTokens = asNumber(usage.totalTokens) ?? totalInput + output;
   const costRec = asRecord(usage.cost);
-  const costUsd = asNumber(costRec?.total) ?? 0;
+  const nativeCostUsd = asNumber(costRec?.total);
+
+  const calc = calculateTokenUsageCost({
+    model: model ?? 'unknown',
+    nativeCostUsd,
+    uncachedInputTokens: uncachedInput,
+    cacheReadTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
+    outputTokens: output,
+    dynamicCatalog: pricingCatalog,
+  });
 
   return {
     uncachedInput,
@@ -918,13 +969,15 @@ function parseUsageDetail(rawUsage: unknown): EntryTokenUsageDetail | undefined 
     output,
     ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
     totalTokens,
-    costUsd,
+    costUsd: roundMicroUsd(calc.costUsd),
+    costSource: calc.costSource,
   };
 }
 
 function parseConversationEntries(
   rows: readonly RawEntryRow[],
   submissions: readonly SubmissionQueueItem[],
+  pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>,
 ): {
   readonly entries: readonly ConversationEntryDetail[];
   readonly enrichedSubmissions: readonly SubmissionQueueItem[];
@@ -1048,7 +1101,7 @@ function parseConversationEntries(
       const thinkingLevel = asString(model0?.thinkingLevel) ?? asString(model0?.providerThinkingLevel);
       const stopReason = asString(model0?.stopReason);
       const durationMs = asNumber(model0?.durationMs);
-      const usage = parseUsageDetail(model0?.usage);
+      const usage = parseUsageDetail(model0?.usage, model, pricingCatalog);
       const rawErrorText = asString(model0?.errorMessage) ?? asString(model0?.error);
       const errorText = rawErrorText ? redactText(rawErrorText) : undefined;
       const isError = stopReason === 'error' || Boolean(errorText);
@@ -1300,6 +1353,7 @@ function buildConversationPages(
     let cacheReadTokens = 0;
     let outputTokens = 0;
     let totalCostUsd = 0;
+    const costSources: (CostSource | undefined)[] = [];
 
     for (const entry of bucket.entries) {
       toolCallCount += entry.toolCalls.length;
@@ -1308,8 +1362,10 @@ function buildConversationPages(
         cacheReadTokens += entry.usage.cacheRead;
         outputTokens += entry.usage.output;
         totalCostUsd += entry.usage.costUsd;
+        costSources.push(entry.usage.costSource);
       }
     }
+    const mergedCostSource = mergeCostSources(costSources);
 
     const notesChars =
       bucket.handoffNotesMd !== undefined
@@ -1337,7 +1393,8 @@ function buildConversationPages(
       totalInputTokens,
       cacheReadTokens,
       outputTokens,
-      totalCostUsd,
+      totalCostUsd: roundMicroUsd(totalCostUsd),
+      ...(mergedCostSource ? { costSource: mergedCostSource } : {}),
     };
 
     return { meta, entries: bucket.entries };
@@ -1450,10 +1507,32 @@ function parseSpanLinkedTraceIds(rawLinks: string | null): string[] {
   return [...ids];
 }
 
+function classifyNonWakeRootReason(rootName: string | null | undefined): string {
+  if (!rootName) {
+    return 'system';
+  }
+  if (rootName === 'inbox.receive' || rootName === 'inbox.apply') {
+    return 'inbox';
+  }
+  if (rootName === 'pi.durable.submit' || rootName === 'pi.durable.phase') {
+    return 'submit';
+  }
+  if (
+    rootName === 'call' ||
+    rootName === 'send' ||
+    rootName === 'channel.send' ||
+    rootName === 'react'
+  ) {
+    return 'channel';
+  }
+  return 'system';
+}
+
 function buildSpanTracesFromRows(
   botId: string,
   rows: readonly RawSpanRow[],
-  limit: number,
+  limit?: number,
+  pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>,
 ): SpanTrace[] {
   const grouped = new Map<string, RawSpanRow[]>();
   for (const row of rows) {
@@ -1474,8 +1553,10 @@ function buildSpanTracesFromRows(
     let totalInputForCache = 0;
     let cacheReadTotal = 0;
     let totalCostUsd = 0;
+    const costSources: (CostSource | undefined)[] = [];
     let hasError = false;
-    let wakeReason = 'agent';
+    let explicitWakeReason: string | undefined;
+    let earliestRootName: string | undefined;
     let place: string | undefined;
 
     const spans: SpanNode[] = sorted.map((row) => {
@@ -1485,28 +1566,58 @@ function buildSpanTracesFromRows(
       const linkedTraceIds = parseSpanLinkedTraceIds(row.links);
       const status: SpanNode['status'] =
         row.status === 'error' ? 'error' : row.status === 'interrupted' ? 'interrupted' : 'ok';
-      if (status === 'error') {
+      if (status === 'error' || (row.error !== null && row.error.length > 0)) {
         hasError = true;
+      }
+
+      if (row.parent_id === null && earliestRootName === undefined) {
+        earliestRootName = row.name;
       }
 
       if (row.name === 'wake') {
         const reason = asString(attributes.reason);
-        if (reason) wakeReason = reason;
+        if (reason && explicitWakeReason === undefined) {
+          explicitWakeReason = reason;
+        }
         const wakePlace = asString(attributes.place);
-        if (wakePlace) place = wakePlace;
-      } else if (row.name === 'pi.durable.submit' && wakeReason === 'agent') {
-        const subType = asString(attributes['submission.type']);
-        if (subType) wakeReason = `submit:${subType}`;
-      } else if (row.name === 'pi.ai.request') {
+        if (wakePlace && place === undefined) {
+          place = wakePlace;
+        }
+      }
+
+      const hasUsageAttr =
+        row.name === 'pi.ai.request' ||
+        attributes['usage.input'] !== undefined ||
+        attributes['usage.output'] !== undefined;
+
+      if (hasUsageAttr) {
         const input = asNumber(attributes['usage.input']) ?? 0;
         const output = asNumber(attributes['usage.output']) ?? 0;
         const cacheRead = asNumber(attributes['usage.cache_read']) ?? 0;
         const cacheWrite = asNumber(attributes['usage.cache_write']) ?? 0;
-        const cost = asNumber(attributes['cost.total']) ?? 0;
+        const nativeCost = asNumber(attributes['cost.total']);
+        const providerAttr = asString(attributes.provider);
+        const modelAttr = asString(attributes.model);
+        const spanModel =
+          providerAttr && modelAttr
+            ? `${providerAttr}/${modelAttr}`
+            : (modelAttr ?? providerAttr ?? 'unknown');
+
+        const costResult = calculateTokenUsageCost({
+          model: spanModel,
+          nativeCostUsd: nativeCost,
+          uncachedInputTokens: input,
+          cacheReadTokens: cacheRead,
+          cacheWriteTokens: cacheWrite,
+          outputTokens: output,
+          dynamicCatalog: pricingCatalog,
+        });
+
         totalInputForCache += input + cacheRead + cacheWrite;
         cacheReadTotal += cacheRead;
         totalTokens += input + cacheRead + cacheWrite + output;
-        totalCostUsd += cost;
+        totalCostUsd += costResult.costUsd;
+        costSources.push(costResult.costSource);
       }
 
       return {
@@ -1524,8 +1635,11 @@ function buildSpanTracesFromRows(
       };
     });
 
+    const wakeReason =
+      explicitWakeReason ?? classifyNonWakeRootReason(earliestRootName ?? sorted[0]?.name);
     const cacheHitRatio =
       totalInputForCache > 0 ? Number((cacheReadTotal / totalInputForCache).toFixed(4)) : 0;
+    const mergedCostSource = mergeCostSources(costSources);
 
     traces.push({
       traceId,
@@ -1536,40 +1650,266 @@ function buildSpanTracesFromRows(
       endAt,
       totalTokens,
       cacheHitRatio,
-      totalCostUsd,
+      totalCostUsd: roundMicroUsd(totalCostUsd),
+      ...(mergedCostSource ? { costSource: mergedCostSource } : {}),
       hasError,
       spans,
     });
   }
 
-  traces.sort((a, b) => b.startAt - a.startAt);
-  return traces.slice(0, limit);
+  traces.sort((a, b) => b.endAt - a.endAt || b.startAt - a.startAt || b.traceId.localeCompare(a.traceId));
+  return limit !== undefined ? traces.slice(0, limit) : traces;
 }
 
-function readRecentSpanTraces(
-  db: DatabaseSync,
-  tables: ReadonlySet<string>,
-  botId: string,
-  limit: number,
-): SpanTrace[] {
-  if (!tables.has('gw_spans')) {
-    return [];
+interface TraceAggregateSummary {
+  readonly traceId: string;
+  readonly maxStart: number;
+  readonly hasError: boolean;
+  readonly wakeReason: string;
+}
+
+function readBotTracePageFromDb(params: {
+  readonly db: DatabaseSync;
+  readonly tables: ReadonlySet<string>;
+  readonly botId: string;
+  readonly query: TracePageQuery;
+  readonly now: number;
+  readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
+}): {
+  readonly pageResult: TracePageResult;
+  readonly summary: TraceSummary;
+} {
+  const pageSize = Math.max(5, Math.min(100, Math.round(params.query.pageSize ?? 20)));
+  if (!params.tables.has('gw_spans')) {
+    const emptySummary: TraceSummary = {
+      totalTraces: 0,
+      errorTraces: 0,
+      availableReasons: [],
+    };
+    return {
+      summary: emptySummary,
+      pageResult: {
+        botId: params.botId,
+        items: [],
+        total: 0,
+        errorTotal: 0,
+        page: 1,
+        pageSize,
+        totalPages: 1,
+        availableReasons: [],
+      },
+    };
   }
-  const traceRows = db
+
+  const since7d = params.now - 7 * MS_PER_DAY;
+  const aggRows = params.db
     .prepare(
-      'SELECT trace_id, MAX(start_at) AS latest_at FROM gw_spans GROUP BY trace_id ORDER BY latest_at DESC LIMIT ?',
+      `SELECT
+         trace_id,
+         MAX(start_at) AS max_start,
+         MAX(CASE WHEN status = 'error' OR (error IS NOT NULL AND error != '') THEN 1 ELSE 0 END) AS has_error,
+         MAX(CASE WHEN name = 'wake' THEN json_extract(attributes, '$.reason') ELSE NULL END) AS wake_reason,
+         (
+           SELECT s2.name
+           FROM gw_spans s2
+           WHERE s2.trace_id = gw_spans.trace_id
+             AND s2.parent_id IS NULL
+           ORDER BY s2.start_at ASC
+           LIMIT 1
+         ) AS root_name
+       FROM gw_spans
+       WHERE start_at >= ?
+       GROUP BY trace_id`,
     )
-    .all(limit) as { readonly trace_id: string }[];
-  if (traceRows.length === 0) {
-    return [];
+    .all(since7d) as {
+      readonly trace_id: string;
+      readonly max_start: number;
+      readonly has_error: number;
+      readonly wake_reason: string | null;
+      readonly root_name: string | null;
+    }[];
+
+  const reasonCounts = new Map<string, number>();
+  let globalErrorTraces = 0;
+  const allSummaries: TraceAggregateSummary[] = [];
+
+  for (const row of aggRows) {
+    const reason =
+      row.wake_reason && row.wake_reason.trim().length > 0
+        ? row.wake_reason.trim()
+        : classifyNonWakeRootReason(row.root_name);
+    const hasError = row.has_error === 1;
+    if (hasError) {
+      globalErrorTraces += 1;
+    }
+    reasonCounts.set(reason, (reasonCounts.get(reason) ?? 0) + 1);
+    allSummaries.push({
+      traceId: row.trace_id,
+      maxStart: row.max_start,
+      hasError,
+      wakeReason: reason,
+    });
   }
-  const placeholders = traceRows.map(() => '?').join(', ');
-  const spanRows = db
-    .prepare(
-      `SELECT span_id, trace_id, parent_id, name, start_at, end_at, status, error, attributes, links FROM gw_spans WHERE trace_id IN (${placeholders}) ORDER BY start_at ASC`,
-    )
-    .all(...traceRows.map((row) => row.trace_id)) as unknown as RawSpanRow[];
-  return buildSpanTracesFromRows(botId, spanRows, limit);
+
+  const availableReasons: TraceReasonCount[] = [...reasonCounts.entries()]
+    .map(([reason, count]) => ({ reason, count }))
+    .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason));
+
+  const summary: TraceSummary = {
+    totalTraces: allSummaries.length,
+    errorTraces: globalErrorTraces,
+    availableReasons,
+  };
+
+  const trimmedSearch = params.query.searchQuery?.trim() ?? '';
+  let searchMatchedTraceIds: Set<string> | undefined;
+  if (trimmedSearch.length > 0) {
+    const pattern = `%${trimmedSearch}%`;
+    const matchedRows = params.db
+      .prepare(
+        `SELECT DISTINCT trace_id
+         FROM gw_spans
+         WHERE start_at >= ?
+           AND (name LIKE ? OR error LIKE ? OR attributes LIKE ?)`,
+      )
+      .all(since7d, pattern, pattern, pattern) as { readonly trace_id: string }[];
+    searchMatchedTraceIds = new Set(matchedRows.map((r) => r.trace_id));
+  }
+
+  const lowerSearch = trimmedSearch.toLowerCase();
+  const matchedSummaries = allSummaries
+    .filter((item) => {
+      if (params.query.status === 'error' && !item.hasError) {
+        return false;
+      }
+      if (params.query.reason && params.query.reason !== 'all' && item.wakeReason !== params.query.reason) {
+        return false;
+      }
+      if (lowerSearch.length > 0) {
+        if (
+          !item.traceId.toLowerCase().includes(lowerSearch) &&
+          !searchMatchedTraceIds?.has(item.traceId)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    })
+    .sort((a, b) => b.maxStart - a.maxStart || b.traceId.localeCompare(a.traceId));
+
+  const total = matchedSummaries.length;
+  const errorTotal = matchedSummaries.reduce((acc, item) => acc + (item.hasError ? 1 : 0), 0);
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+
+  const focusTraceId = params.query.focusTraceId?.trim();
+  let resolvedPage = Math.max(1, Math.min(totalPages, Math.round(params.query.page ?? 1)));
+  let focusedTraceMissingFromMatched = false;
+
+  if (focusTraceId && focusTraceId.length > 0) {
+    const idx = matchedSummaries.findIndex((item) => item.traceId === focusTraceId);
+    if (idx >= 0) {
+      resolvedPage = Math.floor(idx / pageSize) + 1;
+    } else {
+      focusedTraceMissingFromMatched = true;
+    }
+  }
+
+  const startIdx = (resolvedPage - 1) * pageSize;
+  const pageSlice = matchedSummaries.slice(startIdx, startIdx + pageSize);
+  const pageTraceIds = pageSlice.map((item) => item.traceId);
+
+  let items: SpanTrace[] = [];
+  if (pageTraceIds.length > 0) {
+    const placeholders = pageTraceIds.map(() => '?').join(', ');
+    const spanRows = params.db
+      .prepare(
+        `SELECT span_id, trace_id, parent_id, name, start_at, end_at, status, error, attributes, links
+         FROM gw_spans
+         WHERE trace_id IN (${placeholders})
+         ORDER BY start_at ASC`,
+      )
+      .all(...pageTraceIds) as unknown as RawSpanRow[];
+    const built = buildSpanTracesFromRows(params.botId, spanRows, undefined, params.pricingCatalog);
+    const byId = new Map(built.map((trace) => [trace.traceId, trace]));
+    items = pageTraceIds
+      .map((id) => byId.get(id))
+      .filter((trace): trace is SpanTrace => trace !== undefined);
+  }
+
+  let focusedTrace: SpanTrace | undefined;
+  if (focusTraceId && focusTraceId.length > 0) {
+    if (!focusedTraceMissingFromMatched) {
+      focusedTrace = items.find((item) => item.traceId === focusTraceId);
+    } else {
+      const spanRows = params.db
+        .prepare(
+          `SELECT span_id, trace_id, parent_id, name, start_at, end_at, status, error, attributes, links
+           FROM gw_spans
+           WHERE trace_id = ?
+           ORDER BY start_at ASC`,
+        )
+        .all(focusTraceId) as unknown as RawSpanRow[];
+      if (spanRows.length > 0) {
+        focusedTrace = buildSpanTracesFromRows(params.botId, spanRows, 1, params.pricingCatalog)[0];
+      }
+    }
+  }
+
+  return {
+    summary,
+    pageResult: {
+      botId: params.botId,
+      items,
+      total,
+      errorTotal,
+      page: resolvedPage,
+      pageSize,
+      totalPages,
+      availableReasons,
+      ...(focusedTrace ? { focusedTrace } : {}),
+    },
+  };
+}
+
+export function readBotTracePage(params: {
+  readonly dbPath: string;
+  readonly botId: string;
+  readonly query: TracePageQuery;
+  readonly now: number;
+  readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
+}): TracePageResult {
+  const pageSize = Math.max(5, Math.min(100, Math.round(params.query.pageSize ?? 20)));
+  const outcome = withReadOnlyDb(params.dbPath, (db, tables) => {
+    const { pageResult } = readBotTracePageFromDb({
+      db,
+      tables,
+      botId: params.botId,
+      query: params.query,
+      now: params.now,
+      pricingCatalog: params.pricingCatalog,
+    });
+    return pageResult;
+  });
+
+  if (outcome.ok) {
+    return outcome.value;
+  }
+  if (outcome.reason === 'busy') {
+    throw createIpcError('ERR_SQLITE_BUSY', `读取 ${params.botId} 追踪数据库忙: ${outcome.message}`);
+  }
+  if (outcome.reason === 'corrupt') {
+    throw createIpcError('ERR_SQLITE_CORRUPT', `读取 ${params.botId} 追踪数据库损坏: ${outcome.message}`);
+  }
+  return {
+    botId: params.botId,
+    items: [],
+    total: 0,
+    errorTotal: 0,
+    page: 1,
+    pageSize,
+    totalPages: 1,
+    availableReasons: [],
+  };
 }
 
 function findConversationLinkedTraceIds(
@@ -1611,17 +1951,6 @@ function findConversationLinkedTraceIds(
   return [...traceIds];
 }
 
-function inferBillingKind(model: string): ModelTokenDistribution['billingKind'] {
-  const provider = model.split('/')[0]?.toLowerCase() ?? '';
-  if (provider === 'agy' || provider === 'claude-code' || provider === 'codex') {
-    return 'subscription';
-  }
-  if (provider === 'ollama' || provider === 'lmstudio' || provider === 'local' || provider === 'vllm') {
-    return 'local';
-  }
-  return 'api-key';
-}
-
 function formatHourBucketLabel(timestamp: number): string {
   const date = new Date(timestamp);
   const hh = String(date.getHours()).padStart(2, '0');
@@ -1645,6 +1974,7 @@ function collectAssistantUsageSamples(
   db: DatabaseSync,
   tables: ReadonlySet<string>,
   sinceTimestamp: number,
+  pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>,
 ): AssistantUsageSample[] {
   if (!tables.has('pi_entries')) {
     return [];
@@ -1665,13 +1995,13 @@ function collectAssistantUsageSamples(
     if (timestamp > 0 && timestamp < sinceTimestamp) {
       continue;
     }
-    const usage = parseUsageDetail(model0.usage);
-    if (!usage) {
-      continue;
-    }
     const provider = asString(model0.provider);
     const modelId = asString(model0.model);
     const model = provider && modelId ? `${provider}/${modelId}` : (modelId ?? 'unknown');
+    const usage = parseUsageDetail(model0.usage, model, pricingCatalog);
+    if (!usage) {
+      continue;
+    }
     samples.push({ timestamp, model, usage });
   }
   return samples;
@@ -1743,6 +2073,8 @@ function aggregateSamplesIntoBuckets(
     .sort((a, b) => a.timestamp - b.timestamp)
     .map((bucket) => ({
       ...bucket,
+      costUsd: roundMicroUsd(bucket.costUsd),
+      lowCacheCostUsd: roundMicroUsd(bucket.lowCacheCostUsd),
       ...(botId ? { botId } : {}),
     }));
 }
@@ -1785,6 +2117,7 @@ function buildTokenUsageMetricFromSamples(
       cacheWriteTokens: number;
       outputTokens: number;
       equivalentCostUsd: number;
+      costSources: (CostSource | undefined)[];
     }
   >();
 
@@ -1797,16 +2130,18 @@ function buildTokenUsageMetricFromSamples(
       existing.cacheWriteTokens += sample.usage.cacheWrite;
       existing.outputTokens += sample.usage.output;
       existing.equivalentCostUsd += sample.usage.costUsd;
+      existing.costSources.push(sample.usage.costSource);
     } else {
       byModelMap.set(sample.model, {
         model: sample.model,
-        billingKind: inferBillingKind(sample.model),
+        billingKind: resolveModelBillingKind(sample.model),
         requests: 1,
         uncachedInputTokens: sample.usage.uncachedInput,
         cacheReadTokens: sample.usage.cacheRead,
         cacheWriteTokens: sample.usage.cacheWrite,
         outputTokens: sample.usage.output,
         equivalentCostUsd: sample.usage.costUsd,
+        costSources: [sample.usage.costSource],
       });
     }
   }
@@ -1815,11 +2150,29 @@ function buildTokenUsageMetricFromSamples(
     hourly24h,
     daily7d,
     daily30d,
-    byModel: [...byModelMap.values()].sort((a, b) => b.requests - a.requests),
+    byModel: [...byModelMap.values()]
+      .sort((a, b) => b.requests - a.requests)
+      .map((item) => {
+        const mergedSource = mergeCostSources(item.costSources);
+        return {
+          model: item.model,
+          billingKind: item.billingKind,
+          requests: item.requests,
+          uncachedInputTokens: item.uncachedInputTokens,
+          cacheReadTokens: item.cacheReadTokens,
+          cacheWriteTokens: item.cacheWriteTokens,
+          outputTokens: item.outputTokens,
+          equivalentCostUsd: roundMicroUsd(item.equivalentCostUsd),
+          ...(mergedSource ? { costSource: mergedSource } : {}),
+        };
+      }),
   };
 }
 
-export function mergeTokenUsageMetrics(metrics: readonly TokenUsageMetric[]): TokenUsageMetric {
+export function mergeTokenUsageMetrics(
+  metrics: readonly TokenUsageMetric[],
+  byBot?: Readonly<Record<string, TokenUsageMetric>>,
+): TokenUsageMetric {
   const mergeBuckets = (lists: readonly (readonly TokenUsageBucket[])[]): TokenUsageBucket[] => {
     const map = new Map<string, TokenUsageBucket>();
     for (const list of lists) {
@@ -1836,35 +2189,60 @@ export function mergeTokenUsageMetrics(metrics: readonly TokenUsageMetric[]): To
             cacheReadTokens: prev.cacheReadTokens + item.cacheReadTokens,
             cacheWriteTokens: prev.cacheWriteTokens + item.cacheWriteTokens,
             outputTokens: prev.outputTokens + item.outputTokens,
-            costUsd: prev.costUsd + item.costUsd,
+            costUsd: roundMicroUsd(prev.costUsd + item.costUsd),
             lowCacheRequests: prev.lowCacheRequests + item.lowCacheRequests,
-            lowCacheCostUsd: prev.lowCacheCostUsd + item.lowCacheCostUsd,
+            lowCacheCostUsd: roundMicroUsd(prev.lowCacheCostUsd + item.lowCacheCostUsd),
           });
         } else {
-          map.set(key, { ...item, botId: undefined });
+          map.set(key, {
+            ...item,
+            costUsd: roundMicroUsd(item.costUsd),
+            lowCacheCostUsd: roundMicroUsd(item.lowCacheCostUsd),
+            botId: undefined,
+          });
         }
       }
     }
     return [...map.values()].sort((a, b) => a.timestamp - b.timestamp);
   };
 
-  const modelMap = new Map<string, ModelTokenDistribution>();
+  const modelMap = new Map<
+    string,
+    {
+      model: string;
+      billingKind: ModelTokenDistribution['billingKind'];
+      requests: number;
+      uncachedInputTokens: number;
+      cacheReadTokens: number;
+      cacheWriteTokens: number;
+      outputTokens: number;
+      equivalentCostUsd: number;
+      costSources: (CostSource | undefined)[];
+    }
+  >();
   for (const metric of metrics) {
     for (const entry of metric.byModel) {
       const prev = modelMap.get(entry.model);
       if (prev) {
-        modelMap.set(entry.model, {
-          model: prev.model,
-          billingKind: prev.billingKind,
-          requests: prev.requests + entry.requests,
-          uncachedInputTokens: prev.uncachedInputTokens + entry.uncachedInputTokens,
-          cacheReadTokens: prev.cacheReadTokens + entry.cacheReadTokens,
-          cacheWriteTokens: prev.cacheWriteTokens + entry.cacheWriteTokens,
-          outputTokens: prev.outputTokens + entry.outputTokens,
-          equivalentCostUsd: prev.equivalentCostUsd + entry.equivalentCostUsd,
-        });
+        prev.requests += entry.requests;
+        prev.uncachedInputTokens += entry.uncachedInputTokens;
+        prev.cacheReadTokens += entry.cacheReadTokens;
+        prev.cacheWriteTokens += entry.cacheWriteTokens;
+        prev.outputTokens += entry.outputTokens;
+        prev.equivalentCostUsd += entry.equivalentCostUsd;
+        prev.costSources.push(entry.costSource);
       } else {
-        modelMap.set(entry.model, { ...entry });
+        modelMap.set(entry.model, {
+          model: entry.model,
+          billingKind: entry.billingKind,
+          requests: entry.requests,
+          uncachedInputTokens: entry.uncachedInputTokens,
+          cacheReadTokens: entry.cacheReadTokens,
+          cacheWriteTokens: entry.cacheWriteTokens,
+          outputTokens: entry.outputTokens,
+          equivalentCostUsd: entry.equivalentCostUsd,
+          costSources: [entry.costSource],
+        });
       }
     }
   }
@@ -1873,7 +2251,23 @@ export function mergeTokenUsageMetrics(metrics: readonly TokenUsageMetric[]): To
     hourly24h: mergeBuckets(metrics.map((m) => m.hourly24h)),
     daily7d: mergeBuckets(metrics.map((m) => m.daily7d)),
     daily30d: mergeBuckets(metrics.map((m) => m.daily30d)),
-    byModel: [...modelMap.values()].sort((a, b) => b.requests - a.requests),
+    byModel: [...modelMap.values()]
+      .sort((a, b) => b.requests - a.requests)
+      .map((item) => {
+        const mergedSource = mergeCostSources(item.costSources);
+        return {
+          model: item.model,
+          billingKind: item.billingKind,
+          requests: item.requests,
+          uncachedInputTokens: item.uncachedInputTokens,
+          cacheReadTokens: item.cacheReadTokens,
+          cacheWriteTokens: item.cacheWriteTokens,
+          outputTokens: item.outputTokens,
+          equivalentCostUsd: roundMicroUsd(item.equivalentCostUsd),
+          ...(mergedSource ? { costSource: mergedSource } : {}),
+        };
+      }),
+    ...(byBot ? { byBot } : {}),
   };
 }
 
@@ -1881,6 +2275,7 @@ function summarizeConversationTokenUsage(
   db: DatabaseSync,
   tables: ReadonlySet<string>,
   conversationId: number,
+  pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>,
 ): SubagentTokenUsageSummary {
   let totalInputTokens = 0;
   let cacheReadTokens = 0;
@@ -1888,6 +2283,7 @@ function summarizeConversationTokenUsage(
   let outputTokens = 0;
   let totalTokens = 0;
   let costUsd = 0;
+  const costSources: (CostSource | undefined)[] = [];
   let requestsCount = 0;
   let toolCallsCount = 0;
 
@@ -1906,7 +2302,10 @@ function summarizeConversationTokenUsage(
         continue;
       }
       requestsCount += 1;
-      const usage = parseUsageDetail(model0.usage);
+      const provider = asString(model0.provider);
+      const modelId = asString(model0.model);
+      const model = provider && modelId ? `${provider}/${modelId}` : modelId;
+      const usage = parseUsageDetail(model0.usage, model, pricingCatalog);
       if (usage) {
         totalInputTokens += usage.totalInput;
         cacheReadTokens += usage.cacheRead;
@@ -1914,6 +2313,7 @@ function summarizeConversationTokenUsage(
         outputTokens += usage.output;
         totalTokens += usage.totalTokens;
         costUsd += usage.costUsd;
+        costSources.push(usage.costSource);
       }
       const content = Array.isArray(model0.content) ? model0.content : [];
       for (const block of content) {
@@ -1936,8 +2336,8 @@ function summarizeConversationTokenUsage(
     const usageDoc = asRecord(readActiveDocument(db, tables, 'conversation', conversationId, 'pi.usage'));
     const modelsRec = asRecord(usageDoc?.models);
     if (modelsRec) {
-      for (const entry of Object.values(modelsRec)) {
-        const parsed = parseUsageDetail(entry);
+      for (const [modelKey, entry] of Object.entries(modelsRec)) {
+        const parsed = parseUsageDetail(entry, modelKey, pricingCatalog);
         if (!parsed) continue;
         totalInputTokens += parsed.totalInput;
         cacheReadTokens += parsed.cacheRead;
@@ -1945,17 +2345,20 @@ function summarizeConversationTokenUsage(
         outputTokens += parsed.output;
         totalTokens += parsed.totalTokens;
         costUsd += parsed.costUsd;
+        costSources.push(parsed.costSource);
       }
     }
   }
 
+  const mergedCostSource = mergeCostSources(costSources);
   return {
     totalInputTokens,
     cacheReadTokens,
     cacheWriteTokens,
     outputTokens,
     totalTokens,
-    costUsd,
+    costUsd: roundMicroUsd(costUsd),
+    ...(mergedCostSource ? { costSource: mergedCostSource } : {}),
     requestsCount,
     toolCallsCount,
   };
@@ -2040,23 +2443,108 @@ function extractChildResultText(
   return undefined;
 }
 
+function extractCallOutput(
+  call: LiveControlChildCall,
+): { readonly line?: string; readonly at?: number } {
+  if (typeof call.lastOutput === 'string' && call.lastOutput.length > 0) {
+    return { line: call.lastOutput, at: call.lastOutputAt };
+  }
+  if (typeof call.output === 'string' && call.output.length > 0) {
+    return { line: call.output, at: call.lastOutputAt };
+  }
+  if (call.output && typeof call.output === 'object') {
+    const line = typeof call.output.line === 'string' ? call.output.line : undefined;
+    const at = typeof call.output.at === 'number' ? call.output.at : call.lastOutputAt;
+    return { line, at };
+  }
+  return {};
+}
+
 function buildLiveChildCurrentTool(
   liveChild: LiveControlChild | undefined,
 ): ActiveChildTask['currentTool'] | undefined {
-  const firstCall = liveChild?.activity?.calls?.[0];
-  if (!firstCall) {
+  const outerCall = liveChild?.activity?.calls?.[0];
+  if (!outerCall) {
     return undefined;
   }
-  const toolName = firstCall.tool ?? firstCall.name ?? 'tool';
-  const commandPreview = redactText(firstCall.command ?? firstCall.summary ?? toolName);
-  const lastOutputLine = firstCall.lastOutput ?? firstCall.output;
+  const activeCall =
+    outerCall.inner?.calls && outerCall.inner.calls.length > 0
+      ? outerCall.inner.calls[0]
+      : outerCall;
+  const toolName = activeCall.tool ?? activeCall.name ?? outerCall.tool ?? outerCall.name ?? 'tool';
+  const rawPreview =
+    activeCall.preview ??
+    activeCall.command ??
+    activeCall.summary ??
+    outerCall.preview ??
+    outerCall.command ??
+    outerCall.summary ??
+    toolName;
+  const commandPreview = redactText(rawPreview);
+  const outputInfo = extractCallOutput(activeCall);
+  const fallbackOutputInfo = outputInfo.line ? outputInfo : extractCallOutput(outerCall);
   return {
     toolName,
     commandPreview: truncatePreview(commandPreview, 160),
-    runningSince: firstCall.since ?? liveChild?.since ?? Date.now(),
-    ...(lastOutputLine ? { lastOutputLine: truncatePreview(redactText(lastOutputLine), 200) } : {}),
-    ...(firstCall.lastOutputAt ? { lastOutputAt: firstCall.lastOutputAt } : {}),
+    runningSince: activeCall.since ?? outerCall.since ?? liveChild?.since ?? Date.now(),
+    ...(fallbackOutputInfo.line
+      ? { lastOutputLine: truncatePreview(redactText(fallbackOutputInfo.line), 200) }
+      : {}),
+    ...(fallbackOutputInfo.at !== undefined ? { lastOutputAt: fallbackOutputInfo.at } : {}),
   };
+}
+
+function hasLiveWaiting(activity: LiveControlChildActivity | null | undefined): boolean {
+  if (!activity || activity.waiting === undefined || activity.waiting === null) {
+    return false;
+  }
+  if (typeof activity.waiting === 'number') {
+    return activity.waiting > 0 && (activity.calls?.length ?? 0) === 0 && !activity.model;
+  }
+  return true;
+}
+
+function readWaitingMessagesCount(liveChild: LiveControlChild | undefined): number {
+  if (!liveChild) {
+    return 0;
+  }
+  if (typeof liveChild.waitingMessages === 'number' && liveChild.waitingMessages > 0) {
+    return liveChild.waitingMessages;
+  }
+  if (typeof liveChild.activity?.waiting === 'number' && liveChild.activity.waiting > 0) {
+    return liveChild.activity.waiting;
+  }
+  if (
+    liveChild.activity?.waiting &&
+    typeof liveChild.activity.waiting === 'object' &&
+    Array.isArray(liveChild.activity.waiting.children)
+  ) {
+    return liveChild.activity.waiting.children.length;
+  }
+  return 0;
+}
+
+function extractReporterOutcome(
+  taskRow: RawTaskRow | undefined,
+): { readonly outcome?: 'done' | 'failed' | 'aborted'; readonly error?: string } {
+  if (!taskRow) {
+    return {};
+  }
+  const rec = asRecord(safeJsonParse(taskRow.record));
+  const stateRec = asRecord(rec?.state);
+  const outcomeRec = asRecord(stateRec?.outcome) ?? asRecord(rec?.outcome);
+  const rawStatus = asString(outcomeRec?.status);
+  const rawErr = asString(outcomeRec?.error) ?? asString(outcomeRec?.message);
+  if (rawStatus === 'aborted') {
+    return { outcome: 'aborted', error: rawErr };
+  }
+  if (rawStatus === 'failed' || rawStatus === 'faulted' || rawStatus === 'orphaned') {
+    return { outcome: 'failed', error: rawErr };
+  }
+  if (rawStatus === 'completed') {
+    return { outcome: 'done' };
+  }
+  return {};
 }
 
 function buildSubagentTreeInternal(params: {
@@ -2065,11 +2553,15 @@ function buildSubagentTreeInternal(params: {
   readonly botModel: string;
   readonly botThinking: ThinkingLevel;
   readonly liveChildren?: readonly LiveControlChild[];
+  readonly controlChildrenLoaded?: boolean;
+  readonly gatewayRunning?: boolean;
+  readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
   readonly now: number;
 }): {
   readonly roots: readonly SubagentTaskNode[];
   readonly flatById: ReadonlyMap<string, SubagentFlatEntry>;
 } {
+  const controlChildrenLoaded = params.controlChildrenLoaded ?? params.liveChildren !== undefined;
   const liveById = new Map<string, LiveControlChild>();
   for (const child of params.liveChildren ?? []) {
     liveById.set(child.id, child);
@@ -2104,12 +2596,48 @@ function buildSubagentTreeInternal(params: {
     }
   }
 
+  const routineRunByChildId = new Map<
+    string,
+    { readonly result: string; readonly exitCode?: number; readonly endedAt?: number }
+  >();
+  if (params.tables.has('bot_routine_runs')) {
+    const runRows = params.db
+      .prepare(
+        "SELECT result, exit_code, ended_at, output FROM bot_routine_runs WHERE output IS NOT NULL AND output != '' ORDER BY id ASC",
+      )
+      .all() as {
+        readonly result: string;
+        readonly exit_code: number | null;
+        readonly ended_at: number | null;
+        readonly output: string;
+      }[];
+    for (const row of runRows) {
+      const trimmed = row.output.trim();
+      if (trimmed.length > 0) {
+        routineRunByChildId.set(trimmed, {
+          result: row.result,
+          ...(row.exit_code !== null ? { exitCode: row.exit_code } : {}),
+          ...(row.ended_at !== null ? { endedAt: row.ended_at } : {}),
+        });
+      }
+    }
+  }
+
   const childrenDoc = asRecord(
     readActiveDocument(params.db, params.tables, 'conversation', ROOT_CONVERSATION_ID, 'bot.children'),
   );
   const childrenDict = asRecord(childrenDoc?.children) ?? {};
 
-  const rawChildrenEntries: { readonly childId: string; readonly raw: Record<string, unknown> }[] = [];
+  const liveActivityDoc = asRecord(
+    readActiveDocument(params.db, params.tables, 'conversation', ROOT_CONVERSATION_ID, 'bot.children.live'),
+  );
+  const liveActivityDict = asRecord(liveActivityDoc?.children) ?? liveActivityDoc ?? {};
+
+  const rawChildrenEntries: {
+    readonly childId: string;
+    readonly raw: Record<string, unknown>;
+    readonly hasDocRecord: boolean;
+  }[] = [];
   const coveredConvIds = new Set<number>();
 
   for (const [childId, value] of Object.entries(childrenDict)) {
@@ -2121,7 +2649,7 @@ function buildSubagentTreeInternal(params: {
     if (Number.isInteger(convId) && convId > 0) {
       coveredConvIds.add(convId);
     }
-    rawChildrenEntries.push({ childId, raw });
+    rawChildrenEntries.push({ childId, raw, hasDocRecord: true });
   }
 
   for (const conv of conversationsById.values()) {
@@ -2146,6 +2674,7 @@ function buildSubagentTreeInternal(params: {
         title: `子会话 #${conv.id}`,
         conversationId: conv.id,
       },
+      hasDocRecord: false,
     });
   }
 
@@ -2154,12 +2683,12 @@ function buildSubagentTreeInternal(params: {
     { readonly node: Omit<SubagentTaskNode, 'depth' | 'children'>; readonly parentChildId?: string }
   >();
 
-  for (const { childId, raw } of rawChildrenEntries) {
+  for (const { childId, raw, hasDocRecord } of rawChildrenEntries) {
     const conversationId = Number(raw.conversationId) || 0;
     const convRow = conversationsById.get(conversationId);
     const ownerConversationId = convRow?.owner_conversation_id ?? ROOT_CONVERSATION_ID;
     const ownerTaskId = convRow?.owner_task_id ?? undefined;
-    const parentChildId = asString(raw.parent);
+    const parentChildId = asString(raw.parent) ?? liveById.get(childId)?.parent;
     const liveChild = liveById.get(childId);
 
     const reporterTaskIds = Array.isArray(raw.reporters)
@@ -2169,61 +2698,162 @@ function buildSubagentTreeInternal(params: {
       ? raw.reported.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)
       : [];
 
+    const convTasks = tasksByConvId.get(conversationId) ?? [];
+    const reporterTasks = reporterTaskIds
+      .map((id) => tasksById.get(id))
+      .filter((task): task is RawTaskRow => task !== undefined);
+
     const relatedTasks: RawTaskRow[] = [];
     if (ownerTaskId !== undefined) {
       const anchor = tasksById.get(ownerTaskId);
       if (anchor) relatedTasks.push(anchor);
     }
-    for (const repId of reporterTaskIds) {
-      const rep = tasksById.get(repId);
-      if (rep) relatedTasks.push(rep);
+    for (const rep of reporterTasks) {
+      relatedTasks.push(rep);
     }
-    for (const childTask of tasksByConvId.get(conversationId) ?? []) {
+    for (const childTask of convTasks) {
       relatedTasks.push(childTask);
     }
 
     const latestReporterTask =
-      reporterTaskIds.length > 0 ? tasksById.get(reporterTaskIds[reporterTaskIds.length - 1]) : undefined;
-    const activeConvTask = (tasksByConvId.get(conversationId) ?? []).find(
-      (task) => task.status !== 'terminal',
-    );
-    const primaryTask = activeConvTask ?? latestReporterTask ?? (ownerTaskId !== undefined ? tasksById.get(ownerTaskId) : undefined);
+      reporterTasks.length > 0 ? reporterTasks[reporterTasks.length - 1] : undefined;
+    const executionTasks = [
+      ...reporterTasks,
+      ...convTasks.filter((task) => task.kind !== 'bot.child-anchor'),
+    ];
+    const nonTerminalTasks = executionTasks.filter((task) => task.status !== 'terminal');
+    const nonTerminalTasksCount = nonTerminalTasks.length;
+    const activeConvTask = nonTerminalTasks[0];
+    const primaryTask =
+      activeConvTask ??
+      latestReporterTask ??
+      (ownerTaskId !== undefined ? tasksById.get(ownerTaskId) : undefined);
+
+    const convSubmissions = readConversationSubmissions(params.db, params.tables, conversationId);
+    const activeSubmissionsCount = convSubmissions.filter(
+      (sub) => sub.rawStatus === 'queued' || sub.rawStatus === 'placed',
+    ).length;
+    const latestSubmission =
+      convSubmissions.length > 0 ? convSubmissions[convSubmissions.length - 1] : undefined;
+    const latestSubmissionFailureReason = latestSubmission?.failureReason;
+
+    let lastAssistantStopReason: string | undefined;
+    let maxEntryTimestamp: number | undefined;
+    if (params.tables.has('pi_entries') && conversationId > 0) {
+      const lastRows = params.db
+        .prepare(
+          'SELECT record FROM pi_entries WHERE conversation_id = ? ORDER BY id DESC LIMIT 5',
+        )
+        .all(conversationId) as { readonly record: string }[];
+      for (const row of lastRows) {
+        const rec = asRecord(safeJsonParse(row.record));
+        const modelArr = Array.isArray(rec?.model) ? rec.model : [];
+        const model0 = asRecord(modelArr[0]);
+        const ts = asNumber(model0?.timestamp) ?? asNumber(rec?.timestamp) ?? asNumber(rec?.at);
+        if (ts !== undefined && (maxEntryTimestamp === undefined || ts > maxEntryTimestamp)) {
+          maxEntryTimestamp = ts;
+        }
+        if (asString(rec?.kind) === 'pi.assistant' && lastAssistantStopReason === undefined) {
+          lastAssistantStopReason = asString(model0?.stopReason);
+        }
+      }
+    }
+
+    let maxTaskTimestamp: number | undefined;
+    for (const task of relatedTasks) {
+      const rec = asRecord(safeJsonParse(task.record));
+      const ts = asNumber(rec?.endedAt) ?? asNumber(rec?.startedAt);
+      if (ts !== undefined && (maxTaskTimestamp === undefined || ts > maxTaskTimestamp)) {
+        maxTaskTimestamp = ts;
+      }
+    }
 
     const abortRequested = relatedTasks.some((task) => task.abort_requested === 1);
     const background = relatedTasks.some((task) => task.background === 1);
     const rawTaskStatus = normalizeDurableTaskStatus(primaryTask?.status ?? 'terminal');
 
-    const stoppedAt = asNumber(raw.stoppedAt) ?? liveChild?.stoppedAt;
-    const endedAt = asNumber(raw.endedAt) ?? liveChild?.endedAt;
-    const since = asNumber(raw.since) ?? liveChild?.since;
+    const docStoppedAt = asNumber(raw.stoppedAt);
+    const docEndedAt = asNumber(raw.endedAt);
+    const docSince = asNumber(raw.since);
+    const stoppedAt = docStoppedAt ?? liveChild?.stoppedAt;
+    const endedAt = docEndedAt ?? liveChild?.endedAt;
     const startedAt =
       asNumber(raw.startedAt) ??
       liveChild?.startedAt ??
       asNumber(asRecord(safeJsonParse(primaryTask?.record))?.startedAt) ??
       params.now;
     const resultRec = asRecord(raw.result);
-    const failedRaw = asString(resultRec?.failed);
+    const docFailedRaw = asString(raw.failed) ?? asString(resultRec?.failed);
+    const failedRaw = liveChild?.failed ?? docFailedRaw;
+    const reporterInfo = extractReporterOutcome(latestReporterTask);
+    const routineRun = routineRunByChildId.get(childId);
+    const hasLiveActivityDoc =
+      liveActivityDict[childId] !== undefined && liveActivityDict[childId] !== null;
 
+    // RFC §5.2 步骤 1：判定是否处于真实活跃态 isTrulyWorking
+    let isTrulyWorking: boolean;
+    if (controlChildrenLoaded) {
+      isTrulyWorking =
+        liveChild !== undefined &&
+        typeof liveChild.since === 'number' &&
+        liveChild.stoppedAt === undefined;
+    } else {
+      const dbHasActiveExecution =
+        nonTerminalTasksCount > 0 ||
+        activeSubmissionsCount > 0 ||
+        hasLiveActivityDoc ||
+        (routineRun?.result === 'running' && routineRun.endedAt === undefined);
+      if (hasDocRecord) {
+        isTrulyWorking =
+          docStoppedAt === undefined && typeof docSince === 'number' && dbHasActiveExecution;
+      } else {
+        isTrulyWorking = (params.gatewayRunning ?? false) && dbHasActiveExecution;
+      }
+    }
+
+    // RFC §5.2 步骤 2 & 3：活跃态与终态 7 态细分
     let status: SubagentStatus;
     let errorText: string | undefined;
-    if (stoppedAt !== undefined) {
-      status = 'stopped';
-    } else if (endedAt === undefined && since !== undefined) {
-      if (activeConvTask?.status === 'sleeping') {
-        status = 'sleeping';
-      } else if (
-        activeConvTask?.status === 'waiting' ||
-        ((liveChild?.activity?.waiting ?? 0) > 0 &&
-          (liveChild?.activity?.calls?.length ?? 0) === 0 &&
-          !liveChild?.activity?.model)
-      ) {
+
+    if (isTrulyWorking) {
+      if (hasLiveWaiting(liveChild?.activity)) {
         status = 'waiting';
+      } else if (
+        liveChild?.activity?.model?.retry !== undefined ||
+        convTasks.some((task) => task.status === 'sleeping')
+      ) {
+        status = 'sleeping';
       } else {
         status = 'running';
       }
-    } else if (failedRaw !== undefined) {
-      status = failedRaw.toLowerCase().startsWith('aborted') ? 'aborted' : 'failed';
-      errorText = redactText(failedRaw);
+    } else if (stoppedAt !== undefined || routineRun?.result === 'stopped') {
+      status = 'stopped';
+    } else if (
+      reporterInfo.outcome === 'aborted' ||
+      latestSubmissionFailureReason === 'aborted' ||
+      lastAssistantStopReason === 'aborted'
+    ) {
+      status = 'aborted';
+      const rawErr = failedRaw ?? reporterInfo.error ?? latestSubmission?.failureDetail;
+      if (rawErr) {
+        errorText = redactText(rawErr);
+      }
+    } else if (
+      Boolean(failedRaw) ||
+      reporterInfo.outcome === 'failed' ||
+      (latestSubmissionFailureReason !== undefined && latestSubmissionFailureReason !== 'aborted') ||
+      routineRun?.result === 'error' ||
+      routineRun?.result === 'timeout' ||
+      lastAssistantStopReason === 'error'
+    ) {
+      status = 'failed';
+      const rawErr =
+        failedRaw ??
+        reporterInfo.error ??
+        latestSubmission?.failureDetail ??
+        latestSubmissionFailureReason ??
+        (routineRun?.result === 'timeout' ? '例程子任务超时' : '子任务执行失败');
+      errorText = redactText(rawErr);
     } else {
       status = 'completed';
     }
@@ -2235,22 +2865,38 @@ function buildSubagentTreeInternal(params: {
         ? extractChildResultText(params.db, params.tables, conversationId, reportedEntryIds)
         : undefined;
     const resultPreview = resultText ? truncatePreview(resultText, 200) : undefined;
-    const tokenUsage = summarizeConversationTokenUsage(params.db, params.tables, conversationId);
+    const tokenUsage = summarizeConversationTokenUsage(
+      params.db,
+      params.tables,
+      conversationId,
+      params.pricingCatalog,
+    );
     const linkedTraceIds = findConversationLinkedTraceIds(params.db, params.tables, conversationId);
     const currentTool = isActive ? buildLiveChildCurrentTool(liveChild) : undefined;
-    const waitingMessagesCount = isActive ? (liveChild?.activity?.waiting ?? 0) : 0;
+    const waitingMessagesCount = isActive ? readWaitingMessagesCount(liveChild) : 0;
 
     const latestProgressSummary = isActive
       ? currentTool
         ? `执行 ${currentTool.toolName}: ${currentTool.commandPreview}`
-        : waitingMessagesCount > 0
-          ? `等待 ${waitingMessagesCount} 条后续消息`
-          : '模型推理中'
+        : status === 'waiting'
+          ? waitingMessagesCount > 0
+            ? `等待 ${waitingMessagesCount} 个子任务或后续消息`
+            : '等待中'
+          : status === 'sleeping'
+            ? '退避重试休眠中'
+            : '模型推理中'
       : errorText
         ? truncatePreview(errorText, 160)
         : resultPreview;
 
-    const endReference = stoppedAt ?? endedAt ?? params.now;
+    const maxEntryOrTaskTimestamp =
+      maxEntryTimestamp !== undefined && maxTaskTimestamp !== undefined
+        ? Math.max(maxEntryTimestamp, maxTaskTimestamp)
+        : (maxEntryTimestamp ?? maxTaskTimestamp);
+    const lastActivityAt = isActive
+      ? (liveChild?.since ?? maxEntryOrTaskTimestamp ?? startedAt)
+      : (stoppedAt ?? endedAt ?? maxEntryOrTaskTimestamp ?? startedAt);
+    const endReference = isActive ? params.now : (stoppedAt ?? endedAt ?? lastActivityAt);
     const durationMs = Math.max(0, endReference - startedAt);
     const title = redactText(asString(raw.title) ?? liveChild?.title ?? childId);
     const model = asString(raw.model) ?? liveChild?.model ?? params.botModel;
@@ -2284,6 +2930,7 @@ function buildSubagentTreeInternal(params: {
         startedAt,
         ...(endedAt !== undefined ? { endedAt } : {}),
         ...(stoppedAt !== undefined ? { stoppedAt } : {}),
+        lastActivityAt,
         durationMs,
         brief,
         followUpMessagesCount: Math.max(0, reporterTaskIds.length - 1),
@@ -2762,23 +3409,82 @@ function readChannelPlacesAndMessages(params: {
         text,
         rawJsonPreview,
       });
+    }
 
-      if (row.kind === 'message' && row.from_me === 0 && personAddr.length > 0 && row.place) {
-        collaborationEvents.push({
-          id: `collab-${params.botId}-${row.id}`,
-          channelId: row.channel,
-          placeAddress: row.place,
-          placeName: placeNameByAddress.get(row.place) ?? row.place,
-          senderAddress: personAddr,
-          senderName: personInfo?.name ?? personAddr,
-          senderIsBot: personInfo?.isBot ?? false,
-          fromMe: false,
-          mentionsMe: row.mentions_me === 1,
-          wakeDecision,
-          text,
-          timestamp: row.at,
-        });
+    // 独立查询跨 Bot 协作候选事件（不受全局 120 条挤占），并关联接收方 wake traceId
+    const wakeTraceByPlace = new Map<string, { readonly startAt: number; readonly traceId: string }[]>();
+    if (params.tables.has('gw_spans')) {
+      const wakeSpanRows = params.db
+        .prepare(
+          `SELECT trace_id, start_at, json_extract(attributes, '$.place') AS place
+           FROM gw_spans
+           WHERE name = 'wake' AND json_extract(attributes, '$.place') IS NOT NULL
+           ORDER BY start_at DESC
+           LIMIT 500`,
+        )
+        .all() as { readonly trace_id: string; readonly start_at: number; readonly place: string }[];
+      for (const spanRow of wakeSpanRows) {
+        const list = wakeTraceByPlace.get(spanRow.place) ?? [];
+        list.push({ startAt: spanRow.start_at, traceId: spanRow.trace_id });
+        wakeTraceByPlace.set(spanRow.place, list);
       }
+    }
+
+    const collabRows = params.db
+      .prepare(
+        `SELECT e.id, e.channel, e.at, e.place, e.person, e.mentions_me, e.text, e.wake
+         FROM gw_events e
+         LEFT JOIN gw_people p ON p.address = e.person
+         WHERE e.kind = 'message'
+           AND e.from_me = 0
+           AND e.person IS NOT NULL
+           AND e.person != ''
+           AND e.place IS NOT NULL
+           AND (e.mentions_me = 1 OR p.bot = 1 OR e.text LIKE '%[DISPATCH]%' OR e.text LIKE '%[DONE]%' OR e.text LIKE '%[PASS]%' OR e.text LIKE '%[FAIL]%' OR e.text LIKE '%[BLOCKED]%')
+         ORDER BY e.at DESC
+         LIMIT 500`,
+      )
+      .all() as {
+        readonly id: number;
+        readonly channel: string;
+        readonly at: number;
+        readonly place: string;
+        readonly person: string;
+        readonly mentions_me: number;
+        readonly text: string | null;
+        readonly wake: string | null;
+      }[];
+
+    for (const row of collabRows) {
+      const personInfo = peopleByAddress.get(row.person);
+      const wakeCandidates = wakeTraceByPlace.get(row.place);
+      let matchedTraceId: string | undefined;
+      if (wakeCandidates) {
+        let bestDelta = 15_000;
+        for (const cand of wakeCandidates) {
+          const delta = cand.startAt - row.at;
+          if (delta >= -2000 && delta <= bestDelta) {
+            bestDelta = delta;
+            matchedTraceId = cand.traceId;
+          }
+        }
+      }
+
+      collaborationEvents.push({
+        id: `collab-${params.botId}-${row.id}`,
+        channelId: row.channel,
+        placeAddress: row.place,
+        placeName: placeNameByAddress.get(row.place) ?? row.place,
+        senderAddress: row.person,
+        senderName: personInfo?.name ?? row.person,
+        senderIsBot: personInfo?.isBot ?? false,
+        fromMe: false,
+        mentionsMe: row.mentions_me === 1,
+        wakeDecision: normalizeWakeDecision(row.wake),
+        text: redactText(row.text ?? ''),
+        timestamp: row.at,
+        ...(matchedTraceId ? { traceId: matchedTraceId } : {}),
+      });
     }
   }
 
@@ -2813,6 +3519,9 @@ export function readBotSqliteOverview(params: {
   readonly botModel: string;
   readonly botThinking: ThinkingLevel;
   readonly liveChildren?: readonly LiveControlChild[];
+  readonly controlChildrenLoaded?: boolean;
+  readonly gatewayRunning?: boolean;
+  readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
   readonly now: number;
 }): BotSqliteOverview {
   const outcome = withReadOnlyDb(params.dbPath, (db, tables) => {
@@ -2852,7 +3561,7 @@ export function readBotSqliteOverview(params: {
         const rec = asRecord(safeJsonParse(lastAssistant.record));
         const modelArr = Array.isArray(rec?.model) ? rec.model : [];
         const model0 = asRecord(modelArr[0]);
-        const usage = parseUsageDetail(model0?.usage);
+        const usage = parseUsageDetail(model0?.usage, params.botModel, params.pricingCatalog);
         if (usage) {
           estimatedUsedTokens = usage.totalInput > 0 ? usage.totalInput : usage.totalTokens;
         }
@@ -2860,19 +3569,22 @@ export function readBotSqliteOverview(params: {
     }
 
     const since24h = params.now - 24 * MS_PER_HOUR;
-    const samples24h = collectAssistantUsageSamples(db, tables, since24h);
+    const samples24h = collectAssistantUsageSamples(db, tables, since24h, params.pricingCatalog);
     let totalInputTokens = 0;
     let cacheReadTokens = 0;
     let cacheWriteTokens = 0;
     let outputTokens = 0;
     let costUsd = 0;
+    const costSources: (CostSource | undefined)[] = [];
     for (const sample of samples24h) {
       totalInputTokens += sample.usage.totalInput;
       cacheReadTokens += sample.usage.cacheRead;
       cacheWriteTokens += sample.usage.cacheWrite;
       outputTokens += sample.usage.output;
       costUsd += sample.usage.costUsd;
+      costSources.push(sample.usage.costSource);
     }
+    const mergedCostSource = mergeCostSources(costSources);
 
     const { roots } = buildSubagentTreeInternal({
       db,
@@ -2880,6 +3592,9 @@ export function readBotSqliteOverview(params: {
       botModel: params.botModel,
       botThinking: params.botThinking,
       liveChildren: params.liveChildren,
+      controlChildrenLoaded: params.controlChildrenLoaded,
+      gatewayRunning: params.gatewayRunning,
+      pricingCatalog: params.pricingCatalog,
       now: params.now,
     });
     const allSubagents = flattenSubagentNodes(roots);
@@ -2917,59 +3632,126 @@ export function readBotSqliteOverview(params: {
           readonly updated_at: number;
         }[];
 
-      const statsByPlace = new Map<
+      const msgStatsByPlace = new Map<
         string,
-        { m1h: number; w1h: number; m24h: number; w24h: number; lastAt: number }
+        {
+          totalMessages: number;
+          messages24h: number;
+          messages1h: number;
+          lastMessageAt: number | null;
+        }
+      >();
+      if (tables.has('gw_messages')) {
+        const msgRows = db
+          .prepare(
+            `SELECT
+               place,
+               COUNT(*) AS total_messages,
+               SUM(CASE WHEN at >= ? THEN 1 ELSE 0 END) AS messages_24h,
+               SUM(CASE WHEN at >= ? THEN 1 ELSE 0 END) AS messages_1h,
+               MAX(at) AS last_message_at
+             FROM gw_messages
+             WHERE place IS NOT NULL AND deleted_at IS NULL
+             GROUP BY place`,
+          )
+          .all(since24h, since1h) as {
+            readonly place: string;
+            readonly total_messages: number;
+            readonly messages_24h: number;
+            readonly messages_1h: number;
+            readonly last_message_at: number | null;
+          }[];
+        for (const stat of msgRows) {
+          msgStatsByPlace.set(stat.place, {
+            totalMessages: stat.total_messages ?? 0,
+            messages24h: stat.messages_24h ?? 0,
+            messages1h: stat.messages_1h ?? 0,
+            lastMessageAt: stat.last_message_at ?? null,
+          });
+        }
+      }
+
+      const evtStatsByPlace = new Map<
+        string,
+        {
+          totalEvents: number;
+          m1h: number;
+          w1h: number;
+          m24h: number;
+          w24h: number;
+          lastEventAt: number | null;
+          lastInteractionAt: number | null;
+        }
       >();
       if (tables.has('gw_events')) {
         const statsRows = db
           .prepare(
-            `SELECT place,
-                    SUM(CASE WHEN at >= ? THEN 1 ELSE 0 END) AS m1h,
-                    SUM(CASE WHEN at >= ? AND wake IN ('mention','dm','relevant','heard','interaction','steer') THEN 1 ELSE 0 END) AS w1h,
-                    COUNT(*) AS m24h,
-                    SUM(CASE WHEN wake IN ('mention','dm','relevant','heard','interaction','steer') THEN 1 ELSE 0 END) AS w24h,
-                    MAX(at) AS last_at
+            `SELECT
+               place,
+               COUNT(*) AS total_events,
+               SUM(CASE WHEN at >= ? THEN 1 ELSE 0 END) AS m1h,
+               SUM(CASE WHEN at >= ? AND wake IN ('mention','dm','relevant','heard','interaction','steer') THEN 1 ELSE 0 END) AS w1h,
+               SUM(CASE WHEN at >= ? THEN 1 ELSE 0 END) AS m24h,
+               SUM(CASE WHEN at >= ? AND wake IN ('mention','dm','relevant','heard','interaction','steer') THEN 1 ELSE 0 END) AS w24h,
+               MAX(at) AS last_event_at,
+               MAX(CASE WHEN kind IN ('message','interaction','form','command') THEN at ELSE NULL END) AS last_interaction_at
              FROM gw_events
-             WHERE place IS NOT NULL AND at >= ?
+             WHERE place IS NOT NULL
              GROUP BY place`,
           )
-          .all(since1h, since1h, since24h) as {
+          .all(since1h, since1h, since24h, since24h) as {
             readonly place: string;
+            readonly total_events: number;
             readonly m1h: number;
             readonly w1h: number;
             readonly m24h: number;
             readonly w24h: number;
-            readonly last_at: number;
+            readonly last_event_at: number | null;
+            readonly last_interaction_at: number | null;
           }[];
         for (const stat of statsRows) {
-          statsByPlace.set(stat.place, {
-            m1h: stat.m1h,
-            w1h: stat.w1h,
-            m24h: stat.m24h,
-            w24h: stat.w24h,
-            lastAt: stat.last_at,
+          evtStatsByPlace.set(stat.place, {
+            totalEvents: stat.total_events ?? 0,
+            m1h: stat.m1h ?? 0,
+            w1h: stat.w1h ?? 0,
+            m24h: stat.m24h ?? 0,
+            w24h: stat.w24h ?? 0,
+            lastEventAt: stat.last_event_at ?? null,
+            lastInteractionAt: stat.last_interaction_at ?? null,
           });
         }
       }
 
       for (const place of places) {
-        const stat = statsByPlace.get(place.address);
+        const msgStat = msgStatsByPlace.get(place.address);
+        const evtStat = evtStatsByPlace.get(place.address);
         const kind: RawPlaceTrafficFact['placeKind'] =
           place.kind === 'channel' || place.kind === 'group' || place.kind === 'dm'
             ? place.kind
             : 'channel';
+
+        const candidateTimestamps = [msgStat?.lastMessageAt, evtStat?.lastInteractionAt].filter(
+          (val): val is number => typeof val === 'number' && val > 0,
+        );
+        const lastMessageAt =
+          candidateTimestamps.length > 0 ? Math.max(...candidateTimestamps) : null;
+        const totalMessages = Math.max(msgStat?.totalMessages ?? 0, evtStat?.totalEvents ?? 0);
+        const messages24h = Math.max(msgStat?.messages24h ?? 0, evtStat?.m24h ?? 0);
+        const messages1h = Math.max(msgStat?.messages1h ?? 0, evtStat?.m1h ?? 0);
+
         placeFacts.push({
           channelId: place.channel,
           placeAddress: place.address,
           placeName: redactText(place.name ?? place.address),
           placeKind: kind,
-          updatedAt: place.updated_at,
-          messages1h: stat?.m1h ?? 0,
-          wakes1h: stat?.w1h ?? 0,
-          messages24h: stat?.m24h ?? 0,
-          wakes24h: stat?.w24h ?? 0,
-          lastActiveAt: stat?.lastAt ?? place.updated_at,
+          updatedAt: Math.max(place.updated_at, lastMessageAt ?? 0),
+          messages1h,
+          wakes1h: evtStat?.w1h ?? 0,
+          messages24h,
+          wakes24h: evtStat?.w24h ?? 0,
+          totalMessages,
+          lastMessageAt,
+          lastActiveAt: lastMessageAt ?? 0,
         });
       }
     }
@@ -2997,7 +3779,8 @@ export function readBotSqliteOverview(params: {
         cacheReadTokens,
         cacheWriteTokens,
         outputTokens,
-        costUsd,
+        costUsd: roundMicroUsd(costUsd),
+        ...(mergedCostSource ? { costSource: mergedCostSource } : {}),
         requestsCount: samples24h.length,
       },
       placeFacts,
@@ -3051,7 +3834,10 @@ export function readBotSqliteDetail(params: {
   readonly currentNotesMd: string;
   readonly liveContext?: LiveControlContext;
   readonly liveChildren?: readonly LiveControlChild[];
+  readonly controlChildrenLoaded?: boolean;
+  readonly gatewayRunning?: boolean;
   readonly liveModelHold?: LiveSession['modelHold'];
+  readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
   readonly now: number;
 }): BotSqliteDetailData {
   const outcome = withReadOnlyDb(params.dbPath, (db, tables) => {
@@ -3067,6 +3853,7 @@ export function readBotSqliteDetail(params: {
     const { entries: parsedEntries, enrichedSubmissions } = parseConversationEntries(
       rawRootEntries,
       rawSubmissions,
+      params.pricingCatalog,
     );
     const builtPages = buildConversationPages(parsedEntries, params.currentNotesMd);
 
@@ -3080,8 +3867,21 @@ export function readBotSqliteDetail(params: {
       entries: page.entries.slice(-40).map(toLegacyEntryItem),
     }));
 
-    const traces = readRecentSpanTraces(db, tables, params.botId, 60);
-    const samples30d = collectAssistantUsageSamples(db, tables, params.now - 30 * MS_PER_DAY);
+    const { pageResult: firstTracePage, summary: traceSummary } = readBotTracePageFromDb({
+      db,
+      tables,
+      botId: params.botId,
+      query: { page: 1, pageSize: 20 },
+      now: params.now,
+      pricingCatalog: params.pricingCatalog,
+    });
+    const traces = firstTracePage.items;
+    const samples30d = collectAssistantUsageSamples(
+      db,
+      tables,
+      params.now - 30 * MS_PER_DAY,
+      params.pricingCatalog,
+    );
     const tokenUsage = buildTokenUsageMetricFromSamples(samples30d, params.botId, params.now);
 
     const { roots: subagentTree } = buildSubagentTreeInternal({
@@ -3090,6 +3890,9 @@ export function readBotSqliteDetail(params: {
       botModel: params.botModel,
       botThinking: params.botThinking,
       liveChildren: params.liveChildren,
+      controlChildrenLoaded: params.controlChildrenLoaded,
+      gatewayRunning: params.gatewayRunning,
+      pricingCatalog: params.pricingCatalog,
       now: params.now,
     });
 
@@ -3112,16 +3915,28 @@ export function readBotSqliteDetail(params: {
     }
 
     const currentPage = builtPages.find((page) => page.meta.isCurrent) ?? builtPages[0];
+    const computedPageStats = computePageCacheStats(currentPage?.entries ?? []);
     const promptCachePageStats = params.liveContext?.cache
-      ? {
-          requests: params.liveContext.cache.requests,
-          totalInputTokens: params.liveContext.cache.input,
-          cacheReadTokens: params.liveContext.cache.cacheRead,
-          costUsd: params.liveContext.cache.cost,
-          missedHalfCacheCount: params.liveContext.cache.missed,
-          missedHalfCacheCostUsd: params.liveContext.cache.missedCost,
-        }
-      : computePageCacheStats(currentPage?.entries ?? []);
+      ? params.liveContext.cache.cost > 0
+        ? {
+            requests: params.liveContext.cache.requests,
+            totalInputTokens: params.liveContext.cache.input,
+            cacheReadTokens: params.liveContext.cache.cacheRead,
+            costUsd: roundMicroUsd(params.liveContext.cache.cost),
+            costSource: 'native' as const,
+            missedHalfCacheCount: params.liveContext.cache.missed,
+            missedHalfCacheCostUsd: roundMicroUsd(params.liveContext.cache.missedCost),
+          }
+        : {
+            requests: params.liveContext.cache.requests,
+            totalInputTokens: params.liveContext.cache.input,
+            cacheReadTokens: params.liveContext.cache.cacheRead,
+            costUsd: computedPageStats.costUsd,
+            ...(computedPageStats.costSource ? { costSource: computedPageStats.costSource } : {}),
+            missedHalfCacheCount: params.liveContext.cache.missed,
+            missedHalfCacheCostUsd: computedPageStats.missedHalfCacheCostUsd,
+          }
+      : computedPageStats;
 
     const liveSession: LiveSession = {
       botId: params.botId,
@@ -3150,6 +3965,7 @@ export function readBotSqliteDetail(params: {
         pages: legacyPages,
       },
       traces,
+      traceSummary,
       tokenUsage,
       channelPlaces,
       channelMessages,
@@ -3187,6 +4003,11 @@ export function readBotSqliteDetail(params: {
       pages: [],
     },
     traces: [],
+    traceSummary: {
+      totalTraces: 0,
+      errorTraces: 0,
+      availableReasons: [],
+    },
     tokenUsage: {
       hourly24h: [],
       daily7d: [],
@@ -3211,6 +4032,7 @@ function computePageCacheStats(
   let costUsd = 0;
   let missedHalfCacheCount = 0;
   let missedHalfCacheCostUsd = 0;
+  const costSources: (CostSource | undefined)[] = [];
 
   for (const entry of entries) {
     if (entry.kind !== 'pi.assistant' || !entry.usage) {
@@ -3220,19 +4042,22 @@ function computePageCacheStats(
     totalInputTokens += entry.usage.totalInput;
     cacheReadTokens += entry.usage.cacheRead;
     costUsd += entry.usage.costUsd;
+    costSources.push(entry.usage.costSource);
     if (entry.usage.totalInput >= 4000 && entry.usage.cacheRead / entry.usage.totalInput < 0.5) {
       missedHalfCacheCount += 1;
       missedHalfCacheCostUsd += entry.usage.costUsd;
     }
   }
 
+  const mergedCostSource = mergeCostSources(costSources);
   return {
     requests,
     totalInputTokens,
     cacheReadTokens,
-    costUsd,
+    costUsd: roundMicroUsd(costUsd),
+    ...(mergedCostSource ? { costSource: mergedCostSource } : {}),
     missedHalfCacheCount,
-    missedHalfCacheCostUsd,
+    missedHalfCacheCostUsd: roundMicroUsd(missedHalfCacheCostUsd),
   };
 }
 
@@ -3242,6 +4067,7 @@ export function readBotConversationPage(params: {
   readonly currentNotesMd: string;
   readonly liveContext?: LiveControlContext;
   readonly query: ConversationPageQuery;
+  readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
 }): ConversationPageDetail {
   const conversationId = params.query.conversationId ?? ROOT_CONVERSATION_ID;
   const filterKind = params.query.filterKind ?? 'all';
@@ -3265,6 +4091,7 @@ export function readBotConversationPage(params: {
     const { entries: allEntries, enrichedSubmissions } = parseConversationEntries(
       rawRows,
       rawSubmissions,
+      params.pricingCatalog,
     );
     const builtPages = buildConversationPages(allEntries, params.currentNotesMd);
     const pagesMeta = builtPages.map((page) => page.meta);
@@ -3397,6 +4224,9 @@ export function readBotSubagentTree(params: {
   readonly botModel: string;
   readonly botThinking: ThinkingLevel;
   readonly liveChildren?: readonly LiveControlChild[];
+  readonly controlChildrenLoaded?: boolean;
+  readonly gatewayRunning?: boolean;
+  readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
   readonly filter: SubagentTreeFilter;
   readonly now: number;
 }): readonly SubagentTaskNode[] {
@@ -3407,6 +4237,9 @@ export function readBotSubagentTree(params: {
       botModel: params.botModel,
       botThinking: params.botThinking,
       liveChildren: params.liveChildren,
+      controlChildrenLoaded: params.controlChildrenLoaded,
+      gatewayRunning: params.gatewayRunning,
+      pricingCatalog: params.pricingCatalog,
       now: params.now,
     });
     return filterSubagentTree(roots, params.filter);
@@ -3425,6 +4258,9 @@ export function readBotSubagentSession(params: {
   readonly botModel: string;
   readonly botThinking: ThinkingLevel;
   readonly liveChildren?: readonly LiveControlChild[];
+  readonly controlChildrenLoaded?: boolean;
+  readonly gatewayRunning?: boolean;
+  readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
   readonly now: number;
 }): SubagentSessionDetail {
   const outcome = withReadOnlyDb(params.dbPath, (db, tables) => {
@@ -3434,6 +4270,9 @@ export function readBotSubagentSession(params: {
       botModel: params.botModel,
       botThinking: params.botThinking,
       liveChildren: params.liveChildren,
+      controlChildrenLoaded: params.controlChildrenLoaded,
+      gatewayRunning: params.gatewayRunning,
+      pricingCatalog: params.pricingCatalog,
       now: params.now,
     });
 
@@ -3469,7 +4308,11 @@ export function readBotSubagentSession(params: {
           .all(convId) as unknown as RawEntryRow[])
       : [];
     const rawSubmissions = readConversationSubmissions(db, tables, convId);
-    const { entries, enrichedSubmissions } = parseConversationEntries(rawEntries, rawSubmissions);
+    const { entries, enrichedSubmissions } = parseConversationEntries(
+      rawEntries,
+      rawSubmissions,
+      params.pricingCatalog,
+    );
 
     const tasks: DurableTaskRecordItem[] = [];
     if (tables.has('pi_tasks')) {
@@ -3521,7 +4364,7 @@ export function readBotSubagentSession(params: {
           `SELECT span_id, trace_id, parent_id, name, start_at, end_at, status, error, attributes, links FROM gw_spans WHERE trace_id IN (${placeholders}) ORDER BY start_at ASC`,
         )
         .all(...traceIds) as unknown as RawSpanRow[];
-      traces = buildSpanTracesFromRows(params.botId, spanRows, 50);
+      traces = buildSpanTracesFromRows(params.botId, spanRows, 50, params.pricingCatalog);
     }
 
     return {
@@ -3551,9 +4394,15 @@ export function readBotTokensMetric(params: {
   readonly dbPath: string;
   readonly botId: string;
   readonly now: number;
+  readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
 }): TokenUsageMetric {
   const outcome = withReadOnlyDb(params.dbPath, (db, tables) => {
-    const samples = collectAssistantUsageSamples(db, tables, params.now - 30 * MS_PER_DAY);
+    const samples = collectAssistantUsageSamples(
+      db,
+      tables,
+      params.now - 30 * MS_PER_DAY,
+      params.pricingCatalog,
+    );
     return buildTokenUsageMetricFromSamples(samples, params.botId, params.now);
   });
 

@@ -1,3 +1,15 @@
+export type CostSource = 'native' | 'models_dev' | 'fallback' | 'local_free' | 'unknown';
+
+export type ModelBillingKind = 'subscription' | 'api-key' | 'local';
+
+export type EdgeRecencyTier = 'active' | 'recent' | 'dormant' | 'idle';
+
+export type TopologyEdgeInteractionMode =
+  | 'external-message'
+  | 'shared-channel-mention'
+  | 'pots-wake'
+  | 'pots-chat-relay';
+
 export type HostConnectionMode = 'local' | 'ssh';
 export type HostReachability = 'online' | 'degraded' | 'offline';
 export type ServiceManagerKind = 'launchd' | 'systemd' | 'systemd --user' | 'Task Scheduler';
@@ -96,6 +108,7 @@ export interface Bot {
     readonly cacheWriteTokens: number;
     readonly outputTokens: number;
     readonly costUsd: number;
+    readonly costSource?: CostSource;
     readonly requestsCount: number;
   };
   readonly channels: readonly BotChannelBinding[];
@@ -138,7 +151,11 @@ export interface TopologyEdge {
   readonly targetId: string;
   readonly channelPlatform?: ChannelPlatform;
   readonly placeName?: string;
-  readonly interactionMode: 'external-message' | 'shared-channel-mention' | 'pots-wake' | 'pots-chat-relay';
+  readonly interactionMode: TopologyEdgeInteractionMode;
+  readonly lastMessageAt: number | null;
+  readonly recencyTier: EdgeRecencyTier;
+  readonly messageCount24h: number;
+  readonly totalMessageCount: number;
   readonly messages24h: number;
   readonly wakes24h: number;
   readonly lastActiveAt: number;
@@ -233,6 +250,7 @@ export interface LiveSession {
     readonly totalInputTokens: number;
     readonly cacheReadTokens: number;
     readonly costUsd: number;
+    readonly costSource?: CostSource;
     readonly missedHalfCacheCount: number;
     readonly missedHalfCacheCostUsd: number;
   };
@@ -322,8 +340,41 @@ export interface SpanTrace {
   readonly totalTokens: number;
   readonly cacheHitRatio: number;
   readonly totalCostUsd: number;
+  readonly costSource?: CostSource;
   readonly hasError: boolean;
   readonly spans: readonly SpanNode[];
+}
+
+export interface TraceReasonCount {
+  readonly reason: string;
+  readonly count: number;
+}
+
+export interface TraceSummary {
+  readonly totalTraces: number;
+  readonly errorTraces: number;
+  readonly availableReasons: readonly TraceReasonCount[];
+}
+
+export interface TracePageQuery {
+  readonly page?: number;
+  readonly pageSize?: number;
+  readonly reason?: string;
+  readonly status?: 'all' | 'error';
+  readonly searchQuery?: string;
+  readonly focusTraceId?: string;
+}
+
+export interface TracePageResult {
+  readonly botId: string;
+  readonly items: readonly SpanTrace[];
+  readonly total: number;
+  readonly errorTotal: number;
+  readonly page: number;
+  readonly pageSize: number;
+  readonly totalPages: number;
+  readonly availableReasons: readonly TraceReasonCount[];
+  readonly focusedTrace?: SpanTrace;
 }
 
 export interface TokenUsageBucket {
@@ -343,13 +394,14 @@ export interface TokenUsageBucket {
 
 export interface ModelTokenDistribution {
   readonly model: string;
-  readonly billingKind: 'subscription' | 'api-key' | 'local';
+  readonly billingKind: ModelBillingKind;
   readonly requests: number;
   readonly uncachedInputTokens: number;
   readonly cacheReadTokens: number;
   readonly cacheWriteTokens: number;
   readonly outputTokens: number;
   readonly equivalentCostUsd: number;
+  readonly costSource?: CostSource;
 }
 
 export interface TokenUsageMetric {
@@ -357,6 +409,7 @@ export interface TokenUsageMetric {
   readonly daily7d: readonly TokenUsageBucket[];
   readonly daily30d: readonly TokenUsageBucket[];
   readonly byModel: readonly ModelTokenDistribution[];
+  readonly byBot?: Readonly<Record<string, TokenUsageMetric>>;
 }
 
 export interface MemoryIndexItem {
@@ -418,6 +471,7 @@ export interface InterBotMessage {
   readonly wakeDecision: WakeDecision;
   readonly contentPreview: string;
   readonly traceId?: string;
+  readonly traceOwnerBotId?: string;
 }
 
 export interface ChannelPlaceItem {
@@ -509,8 +563,6 @@ export interface SshTestResult {
   readonly steps: readonly SshTestStep[];
 }
 
-export type DataSourceMode = 'real' | 'demo';
-
 export interface LocalHomeProbeSummary {
   readonly hostId: string;
   readonly potsHome: string;
@@ -521,7 +573,6 @@ export interface LocalHomeProbeSummary {
 }
 
 export interface AppRuntimeConfig {
-  readonly mode: DataSourceMode;
   readonly localPotsHomes: readonly string[];
   readonly effectiveLocalHomes: readonly LocalHomeProbeSummary[];
   readonly pollIntervalMs: number;
@@ -530,7 +581,6 @@ export interface AppRuntimeConfig {
 }
 
 export interface AppRuntimeConfigPatch {
-  readonly mode?: DataSourceMode;
   readonly localPotsHomes?: readonly string[];
   readonly pollIntervalMs?: number;
 }
@@ -586,6 +636,7 @@ export interface EntryTokenUsageDetail {
   readonly reasoningTokens?: number;
   readonly totalTokens: number;
   readonly costUsd: number;
+  readonly costSource?: CostSource;
 }
 
 export interface ConversationEntryDetail {
@@ -644,6 +695,7 @@ export interface ConversationPageMeta {
   readonly cacheReadTokens: number;
   readonly outputTokens: number;
   readonly totalCostUsd: number;
+  readonly costSource?: CostSource;
 }
 
 export interface ConversationPageQuery {
@@ -697,6 +749,7 @@ export interface SubagentTokenUsageSummary {
   readonly outputTokens: number;
   readonly totalTokens: number;
   readonly costUsd: number;
+  readonly costSource?: CostSource;
   readonly requestsCount: number;
   readonly toolCallsCount: number;
 }
@@ -724,6 +777,7 @@ export interface SubagentTaskNode {
   readonly startedAt: number;
   readonly endedAt?: number;
   readonly stoppedAt?: number;
+  readonly lastActivityAt: number;
   readonly durationMs: number;
   readonly brief: string;
   readonly followUpMessagesCount: number;
@@ -783,6 +837,7 @@ export interface BotDetailBundle {
   readonly liveSession: LiveSession;
   readonly history: ConversationHistory;
   readonly traces: readonly SpanTrace[];
+  readonly traceSummary: TraceSummary;
   readonly tokenUsage: TokenUsageMetric;
   readonly config: BotConfigBundle;
   readonly interBotMessages: readonly InterBotMessage[];
@@ -825,6 +880,10 @@ export interface PotsHostAdapter {
     botId: string,
     query?: ConversationPageQuery,
   ): Promise<ConversationPageDetail>;
+  getBotTracePage(
+    botId: string,
+    query?: TracePageQuery,
+  ): Promise<TracePageResult>;
   getSubagentTree(
     botId: string,
     filter?: SubagentTreeFilter,

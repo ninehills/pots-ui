@@ -99,7 +99,10 @@ void app.whenReady().then(() => {
     service,
     getWindows: () => BrowserWindow.getAllWindows(),
   });
-  disposeIpc = registered.dispose;
+  disposeIpc = () => {
+    registered.dispose();
+    service.dispose();
+  };
 
   createMainWindow(devServerUrl);
 

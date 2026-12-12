@@ -6,7 +6,6 @@ import { formatDisplayPath } from '../shared/redact.js';
 import type {
   AppRuntimeConfig,
   AppRuntimeConfigPatch,
-  DataSourceMode,
   LocalHomeProbeSummary,
 } from '../shared/types/pots.js';
 import { expandLocalHome, isProductionProtectionEnabled } from './safetyGuard.js';
@@ -17,7 +16,6 @@ const MAX_POLL_INTERVAL_MS = 60_000;
 const CONFIG_FILE_NAME = 'pots-ui-config.json';
 
 interface PersistedRuntimeConfig {
-  readonly mode: DataSourceMode;
   readonly localPotsHomes: readonly string[];
   readonly pollIntervalMs: number;
 }
@@ -32,10 +30,6 @@ export interface ResolvedLocalHome {
   readonly hostId: string;
   readonly physicalPath: string;
   readonly displayPath: string;
-}
-
-function isDataSourceMode(value: unknown): value is DataSourceMode {
-  return value === 'real' || value === 'demo';
 }
 
 function parseEnvLocalHomes(raw: string | undefined, homeDir: string): string[] | undefined {
@@ -101,7 +95,6 @@ export class RuntimeConfigStore {
   private readonly env: NodeJS.ProcessEnv;
   private readonly homeDir: string;
   private readonly configPath: string;
-  private modeOverriddenByUser = false;
 
   constructor(options: RuntimeConfigStoreOptions) {
     this.userDataDir = options.userDataDir;
@@ -125,7 +118,6 @@ export class RuntimeConfigStore {
         return undefined;
       }
       const record = parsed as Record<string, unknown>;
-      const mode: DataSourceMode = isDataSourceMode(record.mode) ? record.mode : 'real';
       const localPotsHomes = Array.isArray(record.localPotsHomes)
         ? deduplicateStrings(
             record.localPotsHomes.filter(
@@ -137,7 +129,7 @@ export class RuntimeConfigStore {
         typeof record.pollIntervalMs === 'number'
           ? clampPollInterval(record.pollIntervalMs)
           : DEFAULT_POLL_INTERVAL_MS;
-      return { mode, localPotsHomes, pollIntervalMs };
+      return { localPotsHomes, pollIntervalMs };
     } catch {
       return undefined;
     }
@@ -145,14 +137,6 @@ export class RuntimeConfigStore {
 
   private writePersisted(config: PersistedRuntimeConfig): void {
     atomicWriteJsonFile(this.configPath, config, 0o600);
-  }
-
-  resolveMode(): DataSourceMode {
-    const persisted = this.readPersisted();
-    if (!this.modeOverriddenByUser && isDataSourceMode(this.env.POTS_UI_MODE)) {
-      return this.env.POTS_UI_MODE;
-    }
-    return persisted?.mode ?? 'real';
   }
 
   resolvePollIntervalMs(): number {
@@ -186,7 +170,6 @@ export class RuntimeConfigStore {
   buildRuntimeConfig(effectiveLocalHomes: readonly LocalHomeProbeSummary[]): AppRuntimeConfig {
     const resolvedHomes = this.resolveLocalHomes();
     return {
-      mode: this.resolveMode(),
       localPotsHomes: resolvedHomes.map((item) => item.displayPath),
       effectiveLocalHomes,
       pollIntervalMs: this.resolvePollIntervalMs(),
@@ -199,9 +182,6 @@ export class RuntimeConfigStore {
     patch: AppRuntimeConfigPatch,
     probeHomes: (homes: readonly ResolvedLocalHome[]) => readonly LocalHomeProbeSummary[],
   ): AppRuntimeConfig {
-    if (patch.mode !== undefined && !isDataSourceMode(patch.mode)) {
-      throw createIpcError('ERR_INVALID_INPUT', 'mode 仅允许为 real 或 demo');
-    }
     if (patch.localPotsHomes !== undefined) {
       if (!Array.isArray(patch.localPotsHomes)) {
         throw createIpcError('ERR_INVALID_INPUT', 'localPotsHomes 必须为路径字符串数组');
@@ -224,12 +204,7 @@ export class RuntimeConfigStore {
       );
     }
 
-    const currentMode = this.resolveMode();
     const currentPersisted = this.readPersisted();
-    const nextMode = patch.mode ?? currentMode;
-    if (patch.mode !== undefined) {
-      this.modeOverriddenByUser = true;
-    }
 
     const nextHomes =
       patch.localPotsHomes !== undefined
@@ -246,7 +221,6 @@ export class RuntimeConfigStore {
         : (currentPersisted?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
 
     this.writePersisted({
-      mode: nextMode,
       localPotsHomes: nextHomes,
       pollIntervalMs: nextPollIntervalMs,
     });

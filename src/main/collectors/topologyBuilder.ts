@@ -8,6 +8,7 @@ import type {
   ChannelOverviewBundle,
   ChannelPlaceItem,
   ChannelPlatform,
+  EdgeRecencyTier,
   Host,
   InterBotMessage,
   TopologyEdge,
@@ -18,9 +19,27 @@ import type {
   RawWakeSourceFact,
 } from './sqliteReader.js';
 
+const MS_PER_HOUR = 3_600_000;
 const MS_PER_DAY = 86_400_000;
 const SEVEN_DAYS_MS = 7 * MS_PER_DAY;
 const DISPATCH_TAG_PATTERN = /\[(DISPATCH|DONE|PASS|FAIL|BLOCKED)\]/;
+
+export function resolveEdgeRecencyTier(
+  lastMessageAt: number | null,
+  nowMs: number,
+): EdgeRecencyTier {
+  if (lastMessageAt === null || !Number.isFinite(lastMessageAt) || lastMessageAt <= 0) {
+    return 'idle';
+  }
+  const ageMs = nowMs - lastMessageAt;
+  if (ageMs <= MS_PER_HOUR) {
+    return 'active';
+  }
+  if (ageMs <= MS_PER_DAY) {
+    return 'recent';
+  }
+  return 'dormant';
+}
 
 export interface TopologyBuildInput {
   readonly hosts: readonly Host[];
@@ -129,8 +148,9 @@ export function buildClusterTopology(input: TopologyBuildInput): TopologyBuildRe
       platform: ChannelPlatform;
       placeName: string;
       messages24h: number;
+      totalMessageCount: number;
       wakes24h: number;
-      lastActiveAt: number;
+      lastMessageAt: number | null;
       hasError: boolean;
     }
   >();
@@ -146,8 +166,9 @@ export function buildClusterTopology(input: TopologyBuildInput): TopologyBuildRe
     readonly messages1h: number;
     readonly wakes1h: number;
     readonly messages24h: number;
+    readonly totalMessages: number;
     readonly wakes24h: number;
-    readonly lastActiveAt: number;
+    readonly lastMessageAt: number | null;
   }): void => {
     const dedupeKey = `${params.binding.type}::${params.placeAddress}`;
     let acc = channelAccumulators.get(dedupeKey);
@@ -194,8 +215,14 @@ export function buildClusterTopology(input: TopologyBuildInput): TopologyBuildRe
     const hasError = params.bot.hasDefinitionError || params.bot.status === 'error';
     if (existingEdge) {
       existingEdge.messages24h = Math.max(existingEdge.messages24h, params.messages24h);
+      existingEdge.totalMessageCount = Math.max(existingEdge.totalMessageCount, params.totalMessages);
       existingEdge.wakes24h = Math.max(existingEdge.wakes24h, params.wakes24h);
-      existingEdge.lastActiveAt = Math.max(existingEdge.lastActiveAt, params.lastActiveAt);
+      if (params.lastMessageAt !== null) {
+        existingEdge.lastMessageAt =
+          existingEdge.lastMessageAt === null
+            ? params.lastMessageAt
+            : Math.max(existingEdge.lastMessageAt, params.lastMessageAt);
+      }
       existingEdge.hasError = existingEdge.hasError || hasError;
     } else {
       channelEdgeStats.set(edgeKey, {
@@ -204,8 +231,9 @@ export function buildClusterTopology(input: TopologyBuildInput): TopologyBuildRe
         platform: params.binding.type,
         placeName: acc.displayName,
         messages24h: params.messages24h,
+        totalMessageCount: params.totalMessages,
         wakes24h: params.wakes24h,
-        lastActiveAt: params.lastActiveAt,
+        lastMessageAt: params.lastMessageAt,
         hasError,
       });
     }
@@ -222,7 +250,11 @@ export function buildClusterTopology(input: TopologyBuildInput): TopologyBuildRe
         if (fact.channelId !== binding.id) {
           return false;
         }
-        return wakeFromSet.has(fact.placeAddress) || input.now - fact.updatedAt <= SEVEN_DAYS_MS;
+        return (
+          wakeFromSet.has(fact.placeAddress) ||
+          fact.totalMessages > 0 ||
+          input.now - fact.updatedAt <= SEVEN_DAYS_MS
+        );
       });
 
       const seenAddresses = new Set<string>();
@@ -237,8 +269,9 @@ export function buildClusterTopology(input: TopologyBuildInput): TopologyBuildRe
           messages1h: fact.messages1h,
           wakes1h: fact.wakes1h,
           messages24h: fact.messages24h,
+          totalMessages: fact.totalMessages,
           wakes24h: fact.wakes24h,
-          lastActiveAt: fact.lastActiveAt,
+          lastMessageAt: fact.lastMessageAt,
         });
       }
 
@@ -256,12 +289,33 @@ export function buildClusterTopology(input: TopologyBuildInput): TopologyBuildRe
           messages1h: 0,
           wakes1h: 0,
           messages24h: 0,
+          totalMessages: 0,
           wakes24h: 0,
-          lastActiveAt: 0,
+          lastMessageAt: null,
         });
       }
 
       if (seenAddresses.size === 0) {
+        const channelFacts = placeFacts.filter((fact) => fact.channelId === binding.id);
+        let fallbackTotal = 0;
+        let fallback24h = 0;
+        let fallback1h = 0;
+        let fallbackWakes24h = 0;
+        let fallbackWakes1h = 0;
+        let fallbackLastMessageAt: number | null = null;
+        for (const fact of channelFacts) {
+          fallbackTotal += fact.totalMessages;
+          fallback24h += fact.messages24h;
+          fallback1h += fact.messages1h;
+          fallbackWakes24h += fact.wakes24h;
+          fallbackWakes1h += fact.wakes1h;
+          if (fact.lastMessageAt !== null) {
+            fallbackLastMessageAt =
+              fallbackLastMessageAt === null
+                ? fact.lastMessageAt
+                : Math.max(fallbackLastMessageAt, fact.lastMessageAt);
+          }
+        }
         const fallbackAddress = `${binding.id}:account`;
         registerEndpoint({
           bot,
@@ -269,11 +323,12 @@ export function buildClusterTopology(input: TopologyBuildInput): TopologyBuildRe
           placeAddress: fallbackAddress,
           displayName: binding.selfAddress ?? binding.id,
           endpointKind: binding.type === 'email' ? 'mailbox' : 'channel',
-          messages1h: 0,
-          wakes1h: 0,
-          messages24h: 0,
-          wakes24h: 0,
-          lastActiveAt: 0,
+          messages1h: fallback1h,
+          wakes1h: fallbackWakes1h,
+          messages24h: fallback24h,
+          totalMessages: fallbackTotal,
+          wakes24h: fallbackWakes24h,
+          lastMessageAt: fallbackLastMessageAt,
         });
       }
     }
@@ -311,6 +366,8 @@ export function buildClusterTopology(input: TopologyBuildInput): TopologyBuildRe
 
   const edges: TopologyEdge[] = [];
   for (const stat of channelEdgeStats.values()) {
+    const recencyTier = resolveEdgeRecencyTier(stat.lastMessageAt, input.now);
+    const lastActiveAt = stat.lastMessageAt ?? 0;
     edges.push({
       id: `edge-ch-${stat.channelId}-${stat.botId}`,
       kind: 'channel-to-bot',
@@ -319,10 +376,14 @@ export function buildClusterTopology(input: TopologyBuildInput): TopologyBuildRe
       channelPlatform: stat.platform,
       placeName: stat.placeName,
       interactionMode: 'external-message',
+      lastMessageAt: stat.lastMessageAt,
+      recencyTier,
+      messageCount24h: stat.messages24h,
+      totalMessageCount: stat.totalMessageCount,
       messages24h: stat.messages24h,
       wakes24h: stat.wakes24h,
-      lastActiveAt: stat.lastActiveAt,
-      activeNow: input.now - stat.lastActiveAt <= 10 * 60_000,
+      lastActiveAt,
+      activeNow: stat.lastMessageAt !== null && input.now - stat.lastMessageAt <= 10 * 60_000,
       ...(stat.hasError ? { hasError: true } : {}),
     });
   }
@@ -381,8 +442,9 @@ function buildInterBotCollaboration(params: {
       placeName?: string;
       interactionMode: 'shared-channel-mention' | 'pots-wake';
       messages24h: number;
+      totalMessageCount: number;
       wakes24h: number;
-      lastActiveAt: number;
+      lastMessageAt: number | null;
     }
   >();
 
@@ -432,7 +494,7 @@ function buildInterBotCollaboration(params: {
         ...(dispatchTag ? { dispatchTag } : {}),
         wakeDecision: evt.wakeDecision,
         contentPreview: evt.text.slice(0, 200),
-        ...(evt.traceId ? { traceId: evt.traceId } : {}),
+        ...(evt.traceId ? { traceId: evt.traceId, traceOwnerBotId: toBot.id } : { traceOwnerBotId: toBot.id }),
       });
 
       const edgeKey = `${fromBotId}->${toBot.id}::shared-channel-mention`;
@@ -446,11 +508,13 @@ function buildInterBotCollaboration(params: {
         evt.wakeDecision === 'steer';
       const prev = botEdgeStats.get(edgeKey);
       if (prev) {
+        prev.totalMessageCount += 1;
         if (isWithin24h) {
           prev.messages24h += 1;
           if (isWake) prev.wakes24h += 1;
         }
-        prev.lastActiveAt = Math.max(prev.lastActiveAt, evt.timestamp);
+        prev.lastMessageAt =
+          prev.lastMessageAt === null ? evt.timestamp : Math.max(prev.lastMessageAt, evt.timestamp);
       } else {
         botEdgeStats.set(edgeKey, {
           fromBotId,
@@ -459,8 +523,9 @@ function buildInterBotCollaboration(params: {
           placeName: evt.placeName,
           interactionMode: 'shared-channel-mention',
           messages24h: isWithin24h ? 1 : 0,
+          totalMessageCount: 1,
           wakes24h: isWithin24h && isWake ? 1 : 0,
-          lastActiveAt: evt.timestamp,
+          lastMessageAt: evt.timestamp,
         });
       }
     }
@@ -490,31 +555,39 @@ function buildInterBotCollaboration(params: {
         dispatchTag: 'WAKE',
         wakeDecision: 'relevant',
         contentPreview: wake.note.slice(0, 200),
+        traceOwnerBotId: toBot.id,
       });
 
       const edgeKey = `${fromBotId}->${toBot.id}::pots-wake`;
       const isWithin24h = wake.timestamp >= since24h;
       const prev = botEdgeStats.get(edgeKey);
       if (prev) {
+        prev.totalMessageCount += 1;
         if (isWithin24h) {
           prev.messages24h += 1;
           prev.wakes24h += 1;
         }
-        prev.lastActiveAt = Math.max(prev.lastActiveAt, wake.timestamp);
+        prev.lastMessageAt =
+          prev.lastMessageAt === null
+            ? wake.timestamp
+            : Math.max(prev.lastMessageAt, wake.timestamp);
       } else {
         botEdgeStats.set(edgeKey, {
           fromBotId,
           toBotId: toBot.id,
           interactionMode: 'pots-wake',
           messages24h: isWithin24h ? 1 : 0,
+          totalMessageCount: 1,
           wakes24h: isWithin24h ? 1 : 0,
-          lastActiveAt: wake.timestamp,
+          lastMessageAt: wake.timestamp,
         });
       }
     }
   }
 
   for (const stat of botEdgeStats.values()) {
+    const recencyTier = resolveEdgeRecencyTier(stat.lastMessageAt, params.now);
+    const lastActiveAt = stat.lastMessageAt ?? 0;
     params.outEdges.push({
       id: `edge-bot-${stat.fromBotId}-${stat.toBotId}-${stat.interactionMode}`,
       kind: 'bot-to-bot',
@@ -523,10 +596,14 @@ function buildInterBotCollaboration(params: {
       ...(stat.channelPlatform ? { channelPlatform: stat.channelPlatform } : {}),
       ...(stat.placeName ? { placeName: stat.placeName } : {}),
       interactionMode: stat.interactionMode,
+      lastMessageAt: stat.lastMessageAt,
+      recencyTier,
+      messageCount24h: stat.messages24h,
+      totalMessageCount: stat.totalMessageCount,
       messages24h: stat.messages24h,
       wakes24h: stat.wakes24h,
-      lastActiveAt: stat.lastActiveAt,
-      activeNow: params.now - stat.lastActiveAt <= 10 * 60_000,
+      lastActiveAt,
+      activeNow: stat.lastMessageAt !== null && params.now - stat.lastMessageAt <= 10 * 60_000,
     });
   }
 

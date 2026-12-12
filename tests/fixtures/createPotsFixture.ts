@@ -842,3 +842,653 @@ export async function createPotsFixture(options?: PotsFixtureOptions): Promise<P
     },
   };
 }
+
+export interface ShowcaseClusterFixtureHandle {
+  readonly rootDir: string;
+  readonly primaryPotsHome: string;
+  readonly secondaryPotsHome: string;
+  readonly potsHomes: readonly string[];
+  readonly userDataDir: string;
+  readonly coordinatorDbPath: string;
+  readonly cleanup(): Promise<void>;
+}
+
+const SHOWCASE_GATEWAY_SCRIPT = String.raw`
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const potsHome = process.env.POTS_HOME || process.cwd();
+if (process.argv[2] !== 'start') process.exit(0);
+
+const pidFile = path.join(potsHome, 'gateway.pid');
+const botsDir = path.join(potsHome, 'bots');
+fs.writeFileSync(pidFile, String(process.pid), 'utf8');
+
+const servers = new Map();
+const startedEpoch = Date.now();
+
+function resolveSocketPath(botDir) {
+  const hash = crypto.createHash('sha256').update(botDir).digest('hex').slice(0, 16);
+  const direct = path.join(botDir, 'control.sock');
+  return Buffer.byteLength(direct) < 100 ? direct : path.join(os.tmpdir(), 'pots-' + hash + '.sock');
+}
+
+function startBotServer(folderId) {
+  const botDir = path.join(botsDir, folderId);
+  const socketPath = resolveSocketPath(botDir);
+  if (fs.existsSync(socketPath)) {
+    try { fs.unlinkSync(socketPath); } catch {}
+  }
+  const server = http.createServer((req, res) => {
+    let def = {};
+    try { def = JSON.parse(fs.readFileSync(path.join(botDir, 'bot.json'), 'utf8')); } catch {}
+    let payload = { ok: false, error: 'not found' };
+    if (req.method === 'GET' && req.url === '/status') {
+      const channels = Array.isArray(def.channels)
+        ? def.channels.map((ch) => ({ id: ch.id, me: ch.type + ':@bot-' + folderId }))
+        : [];
+      payload = {
+        ok: true,
+        result: {
+          id: folderId,
+          version: '0.9.4',
+          name: def.name || folderId,
+          model: def.model || 'agy/gemini-4-neon',
+          judge: def.judge || 'off',
+          busy: folderId === 'coordinator' || folderId === 'backend-worker',
+          children: folderId === 'coordinator' ? 2 : 0,
+          channels,
+        },
+      };
+    } else if (req.method === 'GET' && req.url === '/context') {
+      payload = {
+        ok: true,
+        result: {
+          used: folderId === 'coordinator' ? 186000 : 42000,
+          window: 1048576,
+          compactAt: 983040,
+          cache: {
+            requests: 12,
+            input: 320000,
+            cacheRead: 272000,
+            cost: 0,
+            missed: 1,
+            missedCost: 0,
+          },
+        },
+      };
+    } else if (req.method === 'GET' && req.url === '/children') {
+      const children = folderId === 'coordinator' ? [
+        {
+          id: 'sc-active-followup',
+          title: 'active-followup-runner',
+          conversationId: 101,
+          thinking: 'xhigh',
+          startedAt: startedEpoch - 180000,
+          endedAt: startedEpoch - 90000,
+          since: startedEpoch - 25000,
+          waitingMessages: 1,
+          activity: {
+            calls: [
+              {
+                id: 'call-outer',
+                name: 'codemode',
+                preview: 'verify cluster state',
+                since: startedEpoch - 12000,
+                output: { line: 'outer script executing', at: startedEpoch - 4000 },
+                inner: {
+                  calls: [
+                    {
+                      id: 'call-inner',
+                      name: 'bash',
+                      preview: 'npm run test:integration',
+                      since: startedEpoch - 8000,
+                      output: { line: 'PASS 16/16 checks', at: startedEpoch - 2000 },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+        {
+          id: 'sc-waiting-child',
+          title: 'waiting-for-siblings',
+          parent: 'sc-active-followup',
+          conversationId: 102,
+          thinking: 'high',
+          startedAt: startedEpoch - 50000,
+          since: startedEpoch - 50000,
+          activity: {
+            waiting: { children: ['sc-grandchild-done'], any: false, until: startedEpoch + 60000 },
+          },
+        },
+        {
+          id: 'sc-grandchild-done',
+          title: 'completed-grandchild',
+          parent: 'sc-waiting-child',
+          conversationId: 103,
+          thinking: 'medium',
+          startedAt: startedEpoch - 400000,
+          endedAt: startedEpoch - 350000,
+        },
+        {
+          id: 'sc-failed-child',
+          title: 'failed-migration-check',
+          conversationId: 104,
+          thinking: 'high',
+          startedAt: startedEpoch - 600000,
+          endedAt: startedEpoch - 580000,
+          failed: 'Migration checksum mismatch',
+        },
+        {
+          id: 'sc-aborted-child',
+          title: 'aborted-probe',
+          conversationId: 105,
+          thinking: 'medium',
+          startedAt: startedEpoch - 700000,
+          endedAt: startedEpoch - 690000,
+        },
+        {
+          id: 'sc-stopped-child',
+          title: 'stopped-watcher',
+          conversationId: 106,
+          thinking: 'low',
+          startedAt: startedEpoch - 800000,
+          stoppedAt: startedEpoch - 790000,
+        },
+      ] : [];
+      payload = { ok: true, result: { children } };
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(payload));
+  });
+  server.listen(socketPath);
+  servers.set(folderId, { server, socketPath });
+}
+
+function scanBots() {
+  if (!fs.existsSync(botsDir)) return;
+  const activeNames = new Set(
+    fs.readdirSync(botsDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && /^[a-z0-9][a-z0-9_-]*$/.test(d.name))
+      .map((d) => d.name),
+  );
+  for (const name of activeNames) {
+    if (!servers.has(name)) startBotServer(name);
+  }
+}
+
+scanBots();
+const interval = setInterval(scanBots, 250);
+function shutdown() {
+  clearInterval(interval);
+  for (const [, entry] of servers) {
+    try { entry.server.closeAllConnections(); } catch {}
+    try { entry.server.close(); } catch {}
+    if (fs.existsSync(entry.socketPath)) {
+      try { fs.unlinkSync(entry.socketPath); } catch {}
+    }
+  }
+  if (fs.existsSync(pidFile)) {
+    try {
+      if (fs.readFileSync(pidFile, 'utf8').trim() === String(process.pid)) fs.unlinkSync(pidFile);
+    } catch {}
+  }
+  process.exit(0);
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+`;
+
+function seedCoordinatorShowcaseDb(dbPath: string, now: number): void {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(FULL_32_TABLE_SCHEMA_SQL);
+    db.prepare('INSERT INTO bot_state (key, value) VALUES (?, ?)').run('prompt_version', '0.9.4');
+
+    const insertConv = db.prepare(
+      'INSERT INTO pi_conversations (id, owner_conversation_id, owner_task_id, record) VALUES (?, ?, ?, ?)',
+    );
+    insertConv.run(1, null, null, JSON.stringify({ id: 1 }));
+    insertConv.run(101, 1, 1001, JSON.stringify({ id: 101 }));
+    insertConv.run(102, 101, 1002, JSON.stringify({ id: 102 }));
+    insertConv.run(103, 102, 1003, JSON.stringify({ id: 103 }));
+    insertConv.run(104, 1, 1004, JSON.stringify({ id: 104 }));
+    insertConv.run(105, 1, 1005, JSON.stringify({ id: 105 }));
+    insertConv.run(106, 1, 1006, JSON.stringify({ id: 106 }));
+
+    const insertTask = db.prepare(
+      'INSERT INTO pi_tasks (id, conversation_id, kind, status, abort_requested, background, record) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+    insertTask.run(1001, 1, 'bot.child-anchor', 'running', 0, 1, JSON.stringify({ id: 1001, startedAt: now - 180_000 }));
+    insertTask.run(1011, 1, 'bot.child-reporter', 'running', 0, 1, JSON.stringify({
+      id: 1011,
+      input: { child: 'sc-active-followup', conversationId: 101, message: '[brief from main; you are child sc-active-followup]\nRun follow-up verification.' },
+      startedAt: now - 25_000,
+    }));
+    insertTask.run(1012, 101, 'pi.tool', 'running', 0, 1, JSON.stringify({ id: 1012, startedAt: now - 12_000 }));
+
+    insertTask.run(1002, 101, 'bot.child-anchor', 'waiting', 0, 1, JSON.stringify({ id: 1002, startedAt: now - 50_000 }));
+    insertTask.run(1021, 101, 'bot.child-reporter', 'waiting', 0, 1, JSON.stringify({
+      id: 1021,
+      input: { child: 'sc-waiting-child', conversationId: 102, message: 'Await sibling completion.' },
+      startedAt: now - 50_000,
+    }));
+
+    insertTask.run(1003, 102, 'bot.child-anchor', 'terminal', 0, 0, JSON.stringify({ id: 1003, startedAt: now - 400_000, endedAt: now - 350_000 }));
+    insertTask.run(1031, 102, 'bot.child-reporter', 'terminal', 0, 0, JSON.stringify({
+      id: 1031,
+      input: { child: 'sc-grandchild-done', conversationId: 103, message: 'Inspect schema.' },
+      startedAt: now - 400_000,
+      endedAt: now - 350_000,
+      state: { status: 'terminal', outcome: { status: 'completed' } },
+    }));
+
+    insertTask.run(1004, 1, 'bot.child-anchor', 'terminal', 0, 0, JSON.stringify({ id: 1004, startedAt: now - 600_000, endedAt: now - 580_000 }));
+    insertTask.run(1041, 1, 'bot.child-reporter', 'terminal', 0, 0, JSON.stringify({
+      id: 1041,
+      input: { child: 'sc-failed-child', conversationId: 104, message: 'Check migration.' },
+      startedAt: now - 600_000,
+      endedAt: now - 580_000,
+      state: { status: 'terminal', outcome: { status: 'failed', error: 'Migration checksum mismatch' } },
+    }));
+
+    insertTask.run(1005, 1, 'bot.child-anchor', 'terminal', 1, 0, JSON.stringify({ id: 1005, startedAt: now - 700_000, endedAt: now - 690_000 }));
+    insertTask.run(1051, 1, 'bot.child-reporter', 'terminal', 1, 0, JSON.stringify({
+      id: 1051,
+      input: { child: 'sc-aborted-child', conversationId: 105, message: 'Aborted probe.' },
+      startedAt: now - 700_000,
+      endedAt: now - 690_000,
+      state: { status: 'terminal', outcome: { status: 'aborted' } },
+    }));
+
+    insertTask.run(1006, 1, 'bot.child-anchor', 'terminal', 0, 0, JSON.stringify({ id: 1006, startedAt: now - 800_000, endedAt: now - 790_000 }));
+    insertTask.run(1061, 1, 'bot.child-reporter', 'terminal', 0, 0, JSON.stringify({
+      id: 1061,
+      input: { child: 'sc-stopped-child', conversationId: 106, message: 'Stopped watcher.' },
+      startedAt: now - 800_000,
+      endedAt: now - 790_000,
+      state: { status: 'terminal', outcome: { status: 'completed' } },
+    }));
+
+    // bot.children document with stale since on completed/aborted children to test state machine robustness
+    db.prepare(
+      'INSERT INTO pi_documents (id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(1, 'bot.children', 0, 'bot.children', 'conversation', 1, now - 900_000, null, JSON.stringify({ id: 1 }));
+    db.prepare(
+      'INSERT INTO pi_document_revisions (document_id, seq, kind, version, content) VALUES (?, ?, ?, ?, ?)',
+    ).run(1, 1, 'base', 1, JSON.stringify({
+      next: 7,
+      children: {
+        'sc-active-followup': {
+          id: 'sc-active-followup',
+          title: 'active-followup-runner',
+          conversationId: 101,
+          model: 'agy/gemini-4-neon',
+          thinking: 'xhigh',
+          startedAt: now - 180_000,
+          endedAt: now - 90_000,
+          since: now - 25_000,
+          reporters: ['1011'],
+          reported: [],
+        },
+        'sc-waiting-child': {
+          id: 'sc-waiting-child',
+          title: 'waiting-for-siblings',
+          parent: 'sc-active-followup',
+          conversationId: 102,
+          model: 'agy/gemini-4-carbon',
+          thinking: 'high',
+          startedAt: now - 50_000,
+          since: now - 50_000,
+          reporters: ['1021'],
+          reported: [],
+        },
+        'sc-grandchild-done': {
+          id: 'sc-grandchild-done',
+          title: 'completed-grandchild',
+          parent: 'sc-waiting-child',
+          conversationId: 103,
+          model: 'magpie/google/models/gemini-4-hydrogen',
+          thinking: 'medium',
+          startedAt: now - 400_000,
+          since: now - 400_000,
+          endedAt: now - 350_000,
+          reporters: ['1031'],
+          reported: [2003],
+        },
+        'sc-failed-child': {
+          id: 'sc-failed-child',
+          title: 'failed-migration-check',
+          conversationId: 104,
+          model: 'agy/claude-opus-5-5',
+          thinking: 'high',
+          startedAt: now - 600_000,
+          endedAt: now - 580_000,
+          reporters: ['1041'],
+          reported: [],
+          result: { failed: 'Migration checksum mismatch' },
+        },
+        'sc-aborted-child': {
+          id: 'sc-aborted-child',
+          title: 'aborted-probe',
+          conversationId: 105,
+          model: 'agy/gemini-4-neon',
+          thinking: 'medium',
+          startedAt: now - 700_000,
+          since: now - 700_000,
+          endedAt: now - 690_000,
+          reporters: ['1051'],
+          reported: [],
+        },
+        'sc-stopped-child': {
+          id: 'sc-stopped-child',
+          title: 'stopped-watcher',
+          conversationId: 106,
+          model: 'ollama/qwen3:32b',
+          thinking: 'low',
+          startedAt: now - 800_000,
+          stoppedAt: now - 790_000,
+          reporters: ['1061'],
+          reported: [],
+        },
+      },
+    }));
+
+    // Multi-prefix zero-cost subscription & local models in pi_entries
+    const insertEntry = db.prepare(
+      'INSERT INTO pi_entries (id, conversation_id, head, commit_seq, record) VALUES (?, ?, ?, ?, ?)',
+    );
+    const modelSamples: readonly { readonly id: number; readonly provider: string; readonly model: string; readonly input: number; readonly cacheRead: number; readonly output: number; readonly offsetMs: number }[] = [
+      { id: 1, provider: 'agy', model: 'gemini-4-neon', input: 45_000, cacheRead: 220_000, output: 6_200, offsetMs: 10 * 60_000 },
+      { id: 2, provider: 'agy', model: 'gemini-4-carbon', input: 32_000, cacheRead: 160_000, output: 4_800, offsetMs: 45 * 60_000 },
+      { id: 3, provider: 'magpie/google/models', model: 'gemini-4-hydrogen', input: 18_000, cacheRead: 90_000, output: 2_500, offsetMs: 2 * 3_600_000 },
+      { id: 4, provider: 'agy', model: 'claude-opus-5-5', input: 24_000, cacheRead: 110_000, output: 3_400, offsetMs: 4 * 3_600_000 },
+      { id: 5, provider: 'google-decisions', model: 'gemini-decision-1', input: 120_000, cacheRead: 0, output: 0, offsetMs: 5 * 3_600_000 },
+      { id: 6, provider: 'ollama', model: 'qwen3:32b', input: 60_000, cacheRead: 0, output: 8_000, offsetMs: 6 * 3_600_000 },
+    ];
+    for (const s of modelSamples) {
+      insertEntry.run(s.id, 1, null, s.id, JSON.stringify({
+        id: s.id,
+        conversationId: 1,
+        kind: 'pi.assistant',
+        model: [{
+          role: 'assistant',
+          provider: s.provider,
+          model: s.model,
+          stopReason: 'stop',
+          timestamp: now - s.offsetMs,
+          usage: {
+            input: s.input,
+            cacheRead: s.cacheRead,
+            cacheWrite: 0,
+            output: s.output,
+            totalTokens: s.input + s.cacheRead + s.output,
+            cost: { total: 0 },
+          },
+          content: [{ type: 'text', text: `Showcase response from ${s.provider}/${s.model}` }],
+        }],
+      }));
+    }
+    insertEntry.run(2003, 103, null, 20, JSON.stringify({
+      id: 2003,
+      conversationId: 103,
+      kind: 'pi.assistant',
+      model: [{
+        role: 'assistant',
+        provider: 'magpie/google/models',
+        model: 'gemini-4-hydrogen',
+        stopReason: 'stop',
+        timestamp: now - 355_000,
+        usage: { input: 6000, cacheRead: 12000, cacheWrite: 0, output: 900, totalTokens: 18900, cost: { total: 0 } },
+        content: [{ type: 'text', text: 'Grandchild schema audit completed.' }],
+      }],
+    }));
+
+    // 36 distinct 7-day gw_spans traces (2 pages at pageSize=20)
+    const insertSpan = db.prepare(
+      'INSERT INTO gw_spans (span_id, trace_id, parent_id, name, start_at, end_at, status, error, attributes, links) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    const reasons = ['mention', 'timer', 'judge_no', 'submit'] as const;
+    for (let i = 1; i <= 36; i += 1) {
+      const traceId = `tr-showcase-${String(i).padStart(3, '0')}`;
+      const reason = reasons[(i - 1) % reasons.length];
+      const isErr = i % 7 === 0;
+      const startAt = now - i * 3_600_000;
+      if (reason === 'submit') {
+        insertSpan.run(`sp-${i}-root`, traceId, null, 'pi.durable.submit', startAt, startAt + 1500, isErr ? 'error' : 'ok', isErr ? 'Simulated submit failure' : null, JSON.stringify({ 'conversation.id': 1, 'submission.type': 'input' }), '[]');
+      } else {
+        insertSpan.run(`sp-${i}-root`, traceId, null, 'wake', startAt, startAt + 2000, isErr ? 'error' : 'ok', isErr ? `Simulated ${reason} failure` : null, JSON.stringify({ reason, place: 'discord:#2000001' }), '[]');
+      }
+      insertSpan.run(`sp-${i}-ai`, traceId, `sp-${i}-root`, 'pi.ai.request', startAt + 100, startAt + 1200, isErr ? 'error' : 'ok', null, JSON.stringify({
+        provider: 'agy',
+        model: i % 2 === 0 ? 'gemini-4-neon' : 'gemini-4-carbon',
+        'usage.input': 10_000,
+        'usage.cache_read': 40_000,
+        'usage.output': 1_200,
+        'cost.total': 0,
+      }), '[]');
+    }
+
+    // 4 recency tiers of external channels + cross-bot mentions
+    const insertPlace = db.prepare(
+      'INSERT INTO gw_places (address, channel, name, kind, updated_at, description) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    insertPlace.run('discord:#2000001', 'discord', '#eng-dispatch', 'channel', now - 4 * 60_000, 'Active engineering channel');
+    insertPlace.run('slack:#C200002', 'slack', '#ops-alerts', 'channel', now - 3 * 3_600_000, 'Recent alerts channel');
+    insertPlace.run('telegram:-1002003', 'telegram', 'Release Sync', 'group', now - 2 * 86_400_000, 'Dormant release group');
+    insertPlace.run('email:triage@example.com', 'email', 'triage@example.com', 'dm', now - 10 * 86_400_000, 'Idle mailbox');
+
+    const insertPerson = db.prepare(
+      'INSERT INTO gw_people (address, channel, name, real_name, updated_at, bot) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    insertPerson.run('discord:@bot-architect', 'discord', 'architect', 'Architect Bot', now - 4 * 60_000, 1);
+    insertPerson.run('discord:@bot-backend-worker', 'discord', 'backend-worker', 'Backend Worker', now - 3 * 3_600_000, 1);
+    insertPerson.run('discord:@bot-qa-runner', 'discord', 'qa-runner', 'QA Runner', now - 2 * 86_400_000, 1);
+
+    const insertMsg = db.prepare(
+      'INSERT INTO gw_messages (address, channel, place, person, from_me, mentions_me, text, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    insertMsg.run('discord:#2000001/m1', 'discord', 'discord:#2000001', 'discord:@bot-architect', 0, 1, '[DISPATCH] @coordinator sync release status', now - 4 * 60_000);
+    insertMsg.run('discord:#2000001/m2', 'discord', 'discord:#2000001', 'discord:@bot-backend-worker', 0, 1, '[DONE] @coordinator backend migration finished', now - 22 * 60_000);
+    insertMsg.run('slack:#C200002/m1', 'slack', 'slack:#C200002', 'slack:@user-1', 0, 1, 'Latency check passed', now - 3 * 3_600_000);
+    insertMsg.run('telegram:-1002003/m1', 'telegram', 'telegram:-1002003', 'telegram:@user-2', 0, 0, 'Weekly sync notes', now - 2 * 86_400_000);
+
+    const insertEvt = db.prepare(
+      'INSERT INTO gw_events (channel, kind, at, place, message, person, from_me, mentions_me, text, raw, wake) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    insertEvt.run('discord', 'message', now - 4 * 60_000, 'discord:#2000001', 'discord:#2000001/m1', 'discord:@bot-architect', 0, 1, '[DISPATCH] @coordinator sync release status', '{}', 'mention');
+    insertEvt.run('discord', 'message', now - 3 * 3_600_000, 'discord:#2000001', 'discord:#2000001/m2', 'discord:@bot-backend-worker', 0, 1, '[DONE] @coordinator backend migration finished', '{}', 'mention');
+    insertEvt.run('discord', 'message', now - 2 * 86_400_000, 'discord:#2000001', 'discord:#2000001/m3', 'discord:@bot-qa-runner', 0, 1, '[PASS] @coordinator previous run passed', '{}', 'mention');
+    insertEvt.run('slack', 'message', now - 3 * 3_600_000, 'slack:#C200002', 'slack:#C200002/m1', 'slack:@user-1', 0, 1, 'Latency check passed', '{}', 'relevant');
+    insertEvt.run('telegram', 'message', now - 2 * 86_400_000, 'telegram:-1002003', 'telegram:-1002003/m1', 'telegram:@user-2', 0, 0, 'Weekly sync notes', '{}', 'log');
+
+    db.prepare('INSERT INTO bot_timers (due_at, note, state, set_by, created_at, source) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(now + 180_000, 'Check ops-agent rollout', 'pending', 'agent', now - 15 * 60_000, 'ops-agent');
+  } finally {
+    db.close();
+  }
+}
+
+export async function createShowcaseClusterFixture(options?: {
+  readonly prefix?: string;
+  readonly withGateway?: boolean;
+}): Promise<ShowcaseClusterFixtureHandle> {
+  const prefix = options?.prefix ?? 'pots-ui-showcase-';
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const primaryPotsHome = path.join(rootDir, 'host-primary');
+  const secondaryPotsHome = path.join(rootDir, 'host-secondary');
+  const userDataDir = path.join(rootDir, 'user-data');
+  const now = Date.now();
+
+  fs.mkdirSync(userDataDir, { recursive: true });
+
+  const primaryBots: readonly { readonly id: string; readonly model: string; readonly channels: readonly Record<string, unknown>[]; readonly hasError?: boolean }[] = [
+    {
+      id: 'coordinator',
+      model: 'agy/gemini-4-neon',
+      channels: [
+        { id: 'discord', type: 'discord', wakeFrom: ['discord:#2000001'] },
+        { id: 'slack', type: 'slack', wakeFrom: ['slack:#C200002'] },
+        { id: 'telegram', type: 'telegram', wakeFrom: ['telegram:-1002003'] },
+        { id: 'email', type: 'email', wakeFrom: ['email:triage@example.com'] },
+      ],
+    },
+    {
+      id: 'architect',
+      model: 'agy/gemini-4-carbon',
+      channels: [{ id: 'discord', type: 'discord', wakeFrom: ['discord:#2000001'] }],
+    },
+    {
+      id: 'backend-worker',
+      model: 'agy/gemini-4-neon',
+      channels: [{ id: 'discord', type: 'discord', wakeFrom: ['discord:#2000001'] }],
+    },
+    {
+      id: 'ui-builder',
+      model: 'agy/claude-opus-5-5',
+      channels: [{ id: 'discord', type: 'discord', wakeFrom: ['discord:#2000001'] }],
+    },
+    {
+      id: 'qa-runner',
+      model: 'magpie/google/models/gemini-4-hydrogen',
+      channels: [{ id: 'discord', type: 'discord', wakeFrom: ['discord:#2000001'] }],
+    },
+  ];
+
+  const secondaryBots: readonly { readonly id: string; readonly model: string; readonly channels: readonly Record<string, unknown>[]; readonly hasError?: boolean }[] = [
+    {
+      id: 'ops-agent',
+      model: 'agy/gemini-4-hydrogen',
+      channels: [{ id: 'slack', type: 'slack', wakeFrom: ['slack:#C200002'] }],
+    },
+    {
+      id: 'mail-triage',
+      model: 'ollama/qwen3:32b',
+      channels: [{ id: 'email', type: 'email', wakeFrom: ['email:triage@example.com'] }],
+    },
+    {
+      id: 'alert-watcher',
+      model: 'agy/gemini-4-neon',
+      channels: [{ id: 'slack', type: 'slack', wakeFrom: ['slack:#C200002'] }],
+      hasError: true,
+    },
+  ];
+
+  const setupHome = (
+    potsHome: string,
+    bots: readonly { readonly id: string; readonly model: string; readonly channels: readonly Record<string, unknown>[]; readonly hasError?: boolean }[],
+  ): void => {
+    fs.mkdirSync(path.join(potsHome, 'bots'), { recursive: true });
+    fs.mkdirSync(path.join(potsHome, 'bin'), { recursive: true });
+    fs.mkdirSync(path.join(potsHome, 'logs'), { recursive: true });
+    fs.mkdirSync(path.join(potsHome, 'secrets'), { recursive: true });
+    fs.writeFileSync(path.join(potsHome, 'package.json'), JSON.stringify({ name: 'fixture-pots', version: '0.9.4' }), 'utf8');
+    const gwJs = path.join(potsHome, 'bin', 'pots.js');
+    fs.writeFileSync(gwJs, SHOWCASE_GATEWAY_SCRIPT, 'utf8');
+    fs.writeFileSync(path.join(potsHome, 'bin', 'pots'), `#!/bin/sh\nexec "${process.execPath}" "${gwJs}" "$@"\n`, { encoding: 'utf8', mode: 0o755 });
+
+    for (const bot of bots) {
+      const botDir = path.join(potsHome, 'bots', bot.id);
+      fs.mkdirSync(botDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(botDir, 'bot.json'),
+        JSON.stringify({ name: bot.id, model: bot.model, thinking: 'high', judge: 'off', channels: bot.channels }, null, 2),
+        'utf8',
+      );
+      if (bot.hasError) {
+        fs.writeFileSync(path.join(botDir, 'bot.json.error'), 'Simulated config validation error', 'utf8');
+      }
+      const dbPath = path.join(botDir, 'bot.sqlite');
+      if (bot.id === 'coordinator') {
+        seedCoordinatorShowcaseDb(dbPath, now);
+      } else {
+        const db = new DatabaseSync(dbPath);
+        try {
+          db.exec(FULL_32_TABLE_SCHEMA_SQL);
+          db.prepare('INSERT INTO bot_state (key, value) VALUES (?, ?)').run('prompt_version', '0.9.4');
+          db.prepare('INSERT INTO pi_entries (id, conversation_id, head, commit_seq, record) VALUES (?, ?, ?, ?, ?)').run(
+            1,
+            1,
+            null,
+            1,
+            JSON.stringify({
+              id: 1,
+              conversationId: 1,
+              kind: 'pi.assistant',
+              model: [{
+                role: 'assistant',
+                provider: bot.model.split('/')[0],
+                model: bot.model.split('/').slice(1).join('/'),
+                stopReason: 'stop',
+                timestamp: now - 30 * 60_000,
+                usage: { input: 5000, cacheRead: 15000, cacheWrite: 0, output: 600, totalTokens: 20600, cost: { total: 0 } },
+                content: [{ type: 'text', text: `Ready (${bot.id})` }],
+              }],
+            }),
+          );
+        } finally {
+          db.close();
+        }
+      }
+    }
+  };
+
+  setupHome(primaryPotsHome, primaryBots);
+  setupHome(secondaryPotsHome, secondaryBots);
+
+  const spawned: ChildProcess[] = [];
+  if (options?.withGateway) {
+    const logFd = fs.openSync(path.join(primaryPotsHome, 'logs', 'gateway.log'), 'a');
+    try {
+      const child = spawn(process.execPath, [path.join(primaryPotsHome, 'bin', 'pots.js'), 'start'], {
+        cwd: primaryPotsHome,
+        env: { ...process.env, POTS_HOME: primaryPotsHome },
+        detached: true,
+        stdio: ['ignore', logFd, logFd],
+      });
+      child.unref();
+      spawned.push(child);
+    } finally {
+      fs.closeSync(logFd);
+    }
+    await waitForGatewayAndBots(primaryPotsHome, primaryBots.map((b) => b.id));
+  }
+
+  return {
+    rootDir,
+    primaryPotsHome,
+    secondaryPotsHome,
+    potsHomes: [primaryPotsHome, secondaryPotsHome],
+    userDataDir,
+    coordinatorDbPath: path.join(primaryPotsHome, 'bots', 'coordinator', 'bot.sqlite'),
+    cleanup: async () => {
+      for (const child of spawned) {
+        if (child.pid && isProcessAlive(child.pid)) {
+          try { process.kill(child.pid, 'SIGTERM'); } catch {}
+        }
+      }
+      const gw = inspectGatewayProcess(primaryPotsHome);
+      if (gw.pid && isProcessAlive(gw.pid)) {
+        try { process.kill(gw.pid, 'SIGTERM'); } catch {}
+      }
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        const alive = spawned.some((c) => c.pid !== undefined && isProcessAlive(c.pid));
+        if (!alive) break;
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      }
+      for (const bot of primaryBots) {
+        const sock = resolveControlSocketPath(path.join(primaryPotsHome, 'bots', bot.id));
+        if (fs.existsSync(sock)) {
+          try { fs.unlinkSync(sock); } catch {}
+        }
+      }
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    },
+  };
+}
