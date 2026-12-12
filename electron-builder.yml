@@ -1,0 +1,12 @@
+appId: io.ninehills.pots-ui
+productName: pots-ui
+directories:
+  output: release
+files:
+  - dist/renderer/**/*
+  - dist-electron/**/*
+  - package.json
+mac:
+  target:
+    - dir
+  identity: "-"

@@ -1,0 +1,240 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+  --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", "Menlo", "Consolas", monospace;
+
+  --bg-app: #F4F6F9;
+  --bg-canvas-grid: #CBD5E1;
+  --bg-surface: #FFFFFF;
+  --bg-surface-subtle: #F8FAFC;
+  --bg-surface-elevated: #FFFFFF;
+
+  --border-subtle: #E2E8F0;
+  --border-default: #CBD5E1;
+  --border-strong: #94A3B8;
+
+  --text-primary: #0F172A;
+  --text-secondary: #475569;
+  --text-muted: #64748B;
+  --offline-node-opacity: 0.74;
+
+  --accent-primary: #2563EB;
+  --accent-primary-hover: #1D4ED8;
+  --accent-subtle: #EFF6FF;
+
+  --status-working: #059669;
+  --status-working-bg: #ECFDF5;
+  --status-waiting: #D97706;
+  --status-waiting-bg: #FFFBEB;
+  --status-idle: #475569;
+  --status-idle-bg: #F1F5F9;
+  --status-error: #DC2626;
+  --status-error-bg: #FEF2F2;
+  --status-offline: #94A3B8;
+  --status-offline-bg: #F8FAFC;
+  --status-restarting: #0284C7;
+  --status-restarting-bg: #F0F9FF;
+
+  --edge-channel: #64748B;
+  --edge-channel-highlight: #2563EB;
+  --edge-interbot: #7C3AED;
+  --edge-error: #DC2626;
+
+  --chart-cache-read: #10B981;
+  --chart-uncached-input: #3B82F6;
+  --chart-cache-write: #F59E0B;
+  --chart-output: #8B5CF6;
+
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.08);
+  --shadow-lg: 0 12px 32px rgba(15, 23, 42, 0.14);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-app: #0B0F14;
+  --bg-canvas-grid: #1E293B;
+  --bg-surface: #131922;
+  --bg-surface-subtle: #18202C;
+  --bg-surface-elevated: #1C2635;
+
+  --border-subtle: #232E3F;
+  --border-default: #2E3C51;
+  --border-strong: #475569;
+
+  --text-primary: #F1F5F9;
+  --text-secondary: #94A3B8;
+  --text-muted: #8596AB;
+  --offline-node-opacity: 0.84;
+
+  --accent-primary: #3B82F6;
+  --accent-primary-hover: #60A5FA;
+  --accent-subtle: #172554;
+
+  --status-working: #10B981;
+  --status-working-bg: #064E3B;
+  --status-waiting: #F59E0B;
+  --status-waiting-bg: #451A03;
+  --status-idle: #94A3B8;
+  --status-idle-bg: #1E293B;
+  --status-error: #EF4444;
+  --status-error-bg: #450A0A;
+  --status-offline: #64748B;
+  --status-offline-bg: #0F172A;
+  --status-restarting: #38BDF8;
+  --status-restarting-bg: #0C4A6E;
+
+  --edge-channel: #64748B;
+  --edge-channel-highlight: #60A5FA;
+  --edge-interbot: #A78BFA;
+  --edge-error: #F87171;
+
+  --chart-cache-read: #10B981;
+  --chart-uncached-input: #60A5FA;
+  --chart-cache-write: #FBBF24;
+  --chart-output: #A78BFA;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.65);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-family: var(--font-sans);
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono-tech {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.ellipsis-line {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@keyframes pulse-dot {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.86);
+  }
+}
+
+@keyframes flow-dash {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+.animate-pulse-dot {
+  animation: pulse-dot 1.8s ease-in-out infinite;
+}
+
+.edge-flow-animated {
+  stroke-dasharray: 6 6;
+  animation: flow-dash 1.8s linear infinite;
+}
+
+/* Native <dialog> modal scroll containment prevents wheel chaining to background canvas */
+dialog.pots-dialog:modal {
+  overscroll-behavior: contain;
+  background-color: var(--bg-surface-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  border-radius: 12px;
+  padding: 0;
+  box-shadow: var(--shadow-lg);
+  margin: auto;
+  max-height: calc(100vh - 48px);
+}
+
+dialog.pots-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.48);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.react-flow__pane {
+  cursor: grab;
+}
+
+.react-flow__pane:active {
+  cursor: grabbing;
+}
+
+.react-flow__node {
+  cursor: pointer;
+}
+
+.react-flow__node-hostGroup,
+.react-flow__node-channelGroup {
+  pointer-events: none;
+}
+
+.react-flow__node-hostGroup .host-group-interactive {
+  pointer-events: auto;
+}
+
+.react-flow__minimap {
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: var(--shadow-md);
+}
+
+.react-flow__attribution {
+  display: none;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-default);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
+}

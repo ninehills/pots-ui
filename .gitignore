@@ -1,0 +1,16 @@
+.agent/
+node_modules/
+dist/
+dist-electron/
+release/
+coverage/
+playwright-report/
+test-results/
+prototype/dist/
+prototype/.vite/
+*.log
+*.local
+*.tsbuildinfo
+.DS_Store
+.env
+.env.*

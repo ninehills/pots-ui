@@ -1,0 +1,40 @@
+{
+  "name": "pots-ui",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Read-only observability and restricted host operations console for pi-durable-bot (pots)",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist-electron/main/index.js",
+  "scripts": {
+    "dev": "npm run build:main && sh -c 'npx vite --host 127.0.0.1 --port 18140 --strictPort & VITE_PID=$!; trap \"kill $VITE_PID 2>/dev/null || true\" EXIT INT TERM; until curl -sf http://127.0.0.1:18140 >/dev/null 2>&1; do sleep 0.2; done; POTS_UI_DEV_SERVER_URL=http://127.0.0.1:18140 npx electron .'",
+    "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "build:main": "tsc -b --force tsconfig.main.json && esbuild src/preload/index.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload/index.cjs",
+    "build:renderer": "vite build",
+    "build": "npm run typecheck && npm run build:main && npm run build:renderer",
+    "test:integration": "POTS_UI_TEST_MODE=1 POTS_UI_PROTECT_REAL_HOME=1 vitest run --config vitest.config.ts",
+    "test:e2e": "npm run build && POTS_UI_TEST_MODE=1 POTS_UI_PROTECT_REAL_HOME=1 playwright test --config playwright.config.ts",
+    "pack": "npm run build && electron-builder --dir"
+  },
+  "dependencies": {
+    "@xyflow/react": "^12.6.0",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.0",
+    "@tailwindcss/vite": "^4.1.7",
+    "@types/node": "^24.9.0",
+    "@types/react": "^19.1.4",
+    "@types/react-dom": "^19.1.4",
+    "@vitejs/plugin-react": "^4.5.0",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.25.0",
+    "tailwindcss": "^4.1.7",
+    "typescript": "^5.8.3",
+    "vite": "^6.4.6",
+    "vitest": "^5.1.2"
+  }
+}

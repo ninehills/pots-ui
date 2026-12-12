@@ -1,0 +1,950 @@
+import os from 'node:os';
+import path from 'node:path';
+import type { BrowserWindow, IpcMain } from 'electron';
+import { createIpcError, POTS_IPC_CHANNELS } from '../shared/ipcChannels.js';
+import type {
+  AppRuntimeConfig,
+  AppRuntimeConfigPatch,
+  Bot,
+  BotDetailBundle,
+  ChannelMessage,
+  ChannelOverviewBundle,
+  ChannelPlaceItem,
+  ClusterUpdatedEvent,
+  ConversationPageDetail,
+  ConversationPageQuery,
+  GlobalClusterSnapshot,
+  Host,
+  InterBotMessage,
+  PotsHostAdapter,
+  SshCandidateHost,
+  SshConnectionInput,
+  SshTestResult,
+  SubagentSessionDetail,
+  SubagentTaskNode,
+  SubagentTreeFilter,
+  TokenUsageMetric,
+  TopologyEdge,
+} from '../shared/types/pots.js';
+import {
+  collectLocalBotDetail,
+  collectLocalBotTokensMetric,
+  collectLocalConversationPage,
+  collectLocalHostSnapshot,
+  collectLocalSubagentSession,
+  collectLocalSubagentTree,
+  probeLocalHomeSummary,
+  type LocalBotDescriptor,
+} from './collectors/localCollector.js';
+import {
+  mergeTokenUsageMetrics,
+  type RawChannelEventFact,
+  type RawPlaceTrafficFact,
+  type RawWakeSourceFact,
+} from './collectors/sqliteReader.js';
+import {
+  collectSshHostSnapshot,
+  collectSshHostTokensMetric,
+  collectSshRemoteBotDetail,
+  collectSshRemoteConversationPage,
+  collectSshRemoteSubagentSession,
+  collectSshRemoteSubagentTree,
+  DEFAULT_SSH_COLLECTOR_TIMEOUT_MS,
+  restartSshRemoteBot,
+  restartSshRemoteGateway,
+  testSshConnection as executeSshTestConnection,
+  validateSshConnectionInput,
+  type SshCollectorContext,
+  type SshHostSnapshotResult,
+} from './collectors/sshCollector.js';
+import {
+  parseSshConfigCandidates,
+  SshHostStore,
+  type PersistedSshHostRecord,
+} from './collectors/sshConfigParser.js';
+import {
+  buildChannelOverviewBundle,
+  buildClusterTopology,
+} from './collectors/topologyBuilder.js';
+import { LocalHostOpsManager } from './ops/hostOps.js';
+import { RuntimeConfigStore } from './runtimeConfig.js';
+import { assertMutablePotsHome } from './safetyGuard.js';
+
+export interface PotsBackendServiceOptions {
+  readonly userDataDir: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly homeDir: string;
+  readonly sshTimeoutMs?: number;
+  readonly opsStopWaitMs?: number;
+  readonly opsStartWaitMs?: number;
+  readonly onClusterEvent?: (event: ClusterUpdatedEvent) => void;
+}
+
+interface RemoteBotRef {
+  readonly botId: string;
+  readonly folderId: string;
+  readonly record: PersistedSshHostRecord;
+  readonly bot: Bot;
+}
+
+interface CachedClusterState {
+  readonly snapshot: GlobalClusterSnapshot;
+  readonly interBotMessages: readonly InterBotMessage[];
+  readonly localHostPathById: ReadonlyMap<string, string>;
+  readonly remoteHostById: ReadonlyMap<string, PersistedSshHostRecord>;
+  readonly localBotById: ReadonlyMap<string, LocalBotDescriptor>;
+  readonly remoteBotById: ReadonlyMap<string, RemoteBotRef>;
+  readonly updatedAt: number;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return undefined;
+  }
+  return value as Record<string, unknown>;
+}
+
+function requireNonEmptyString(value: unknown, fieldName: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw createIpcError('ERR_INVALID_INPUT', `${fieldName} 必须为非空字符串`);
+  }
+  return value.trim();
+}
+
+function parseOptionalString(value: unknown, fieldName: string): string | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    throw createIpcError('ERR_INVALID_INPUT', `${fieldName} 必须为字符串`);
+  }
+  return value;
+}
+
+function parseRuntimeConfigPatch(raw: unknown): AppRuntimeConfigPatch {
+  const rec = asRecord(raw);
+  if (!rec) {
+    throw createIpcError('ERR_INVALID_INPUT', '配置更新参数必须为对象');
+  }
+  const patch: {
+    mode?: AppRuntimeConfigPatch['mode'];
+    localPotsHomes?: readonly string[];
+    pollIntervalMs?: number;
+  } = {};
+
+  if (rec.mode !== undefined) {
+    if (rec.mode !== 'real' && rec.mode !== 'demo') {
+      throw createIpcError('ERR_INVALID_INPUT', 'mode 仅允许为 real 或 demo');
+    }
+    patch.mode = rec.mode;
+  }
+  if (rec.localPotsHomes !== undefined) {
+    if (!Array.isArray(rec.localPotsHomes) || rec.localPotsHomes.some((v) => typeof v !== 'string')) {
+      throw createIpcError('ERR_INVALID_INPUT', 'localPotsHomes 必须为字符串数组');
+    }
+    patch.localPotsHomes = rec.localPotsHomes as string[];
+  }
+  if (rec.pollIntervalMs !== undefined) {
+    if (typeof rec.pollIntervalMs !== 'number' || !Number.isFinite(rec.pollIntervalMs)) {
+      throw createIpcError('ERR_INVALID_INPUT', 'pollIntervalMs 必须为有效数值');
+    }
+    patch.pollIntervalMs = rec.pollIntervalMs;
+  }
+  return patch;
+}
+
+function parseSshConnectionInput(raw: unknown): SshConnectionInput {
+  const rec = asRecord(raw);
+  if (!rec) {
+    throw createIpcError('ERR_INVALID_INPUT', 'SSH 连接配置必须为对象');
+  }
+  const input: SshConnectionInput = {
+    alias: typeof rec.alias === 'string' ? rec.alias.trim() : '',
+    host: typeof rec.host === 'string' ? rec.host.trim() : '',
+    port: typeof rec.port === 'number' ? rec.port : Number.NaN,
+    user: typeof rec.user === 'string' ? rec.user.trim() : '',
+    authMethod: rec.authMethod === 'identity-file' ? 'identity-file' : 'ssh-agent',
+    ...(typeof rec.identityFile === 'string' && rec.identityFile.trim().length > 0
+      ? { identityFile: rec.identityFile.trim() }
+      : {}),
+    potsHome: typeof rec.potsHome === 'string' ? rec.potsHome.trim() : '',
+    fromSshConfig: rec.fromSshConfig === true,
+  };
+  if (rec.authMethod !== 'ssh-agent' && rec.authMethod !== 'identity-file') {
+    throw createIpcError('ERR_INVALID_INPUT', 'authMethod 仅允许为 ssh-agent 或 identity-file');
+  }
+  validateSshConnectionInput(input);
+  return input;
+}
+
+function parseConversationPageQuery(raw: unknown): ConversationPageQuery {
+  if (raw === undefined || raw === null) {
+    return {};
+  }
+  const rec = asRecord(raw);
+  if (!rec) {
+    throw createIpcError('ERR_INVALID_INPUT', '会话分页查询参数必须为对象');
+  }
+  const filterKind = rec.filterKind;
+  if (
+    filterKind !== undefined &&
+    filterKind !== 'all' &&
+    filterKind !== 'user' &&
+    filterKind !== 'thinking' &&
+    filterKind !== 'tool' &&
+    filterKind !== 'system' &&
+    filterKind !== 'error'
+  ) {
+    throw createIpcError('ERR_INVALID_INPUT', '无效的 filterKind 筛选项');
+  }
+  return {
+    ...(typeof rec.conversationId === 'number' ? { conversationId: rec.conversationId } : {}),
+    ...(typeof rec.pageIndex === 'number' ? { pageIndex: rec.pageIndex } : {}),
+    ...(filterKind ? { filterKind } : {}),
+    ...(typeof rec.searchQuery === 'string' ? { searchQuery: rec.searchQuery } : {}),
+    ...(typeof rec.limit === 'number' ? { limit: rec.limit } : {}),
+    ...(typeof rec.cursor === 'number' ? { cursor: rec.cursor } : {}),
+  };
+}
+
+function parseSubagentTreeFilter(raw: unknown): SubagentTreeFilter {
+  if (raw === undefined || raw === null) {
+    return {};
+  }
+  const rec = asRecord(raw);
+  if (!rec) {
+    throw createIpcError('ERR_INVALID_INPUT', '子 Agent 树筛选参数必须为对象');
+  }
+  const scope = rec.scope;
+  if (scope !== undefined && scope !== 'all' && scope !== 'active' && scope !== 'history') {
+    throw createIpcError('ERR_INVALID_INPUT', 'scope 仅允许为 all、active 或 history');
+  }
+  return {
+    ...(scope ? { scope } : {}),
+    ...(typeof rec.searchQuery === 'string' ? { searchQuery: rec.searchQuery } : {}),
+  };
+}
+
+export class PotsBackendService implements PotsHostAdapter {
+  private readonly runtimeStore: RuntimeConfigStore;
+  private readonly sshStore: SshHostStore;
+  private readonly opsManager = new LocalHostOpsManager();
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly homeDir: string;
+  private readonly sshTimeoutMs: number;
+  private readonly opsStopWaitMs?: number;
+  private readonly opsStartWaitMs?: number;
+  private readonly onClusterEvent?: (event: ClusterUpdatedEvent) => void;
+
+  private readonly sshSnapshotCache = new Map<string, SshHostSnapshotResult>();
+  private cachedCluster: CachedClusterState | undefined;
+
+  constructor(options: PotsBackendServiceOptions) {
+    this.env = options.env;
+    this.homeDir = options.homeDir;
+    this.sshTimeoutMs = options.sshTimeoutMs ?? DEFAULT_SSH_COLLECTOR_TIMEOUT_MS;
+    this.opsStopWaitMs = options.opsStopWaitMs;
+    this.opsStartWaitMs = options.opsStartWaitMs;
+    this.onClusterEvent = options.onClusterEvent;
+    this.runtimeStore = new RuntimeConfigStore({
+      userDataDir: options.userDataDir,
+      env: options.env,
+      homeDir: options.homeDir,
+    });
+    this.sshStore = new SshHostStore(options.userDataDir);
+  }
+
+  private sshContext(): SshCollectorContext {
+    return {
+      env: this.env,
+      homeDir: this.homeDir,
+      timeoutMs: this.sshTimeoutMs,
+    };
+  }
+
+  private emitClusterEvent(reason: ClusterUpdatedEvent['reason']): void {
+    this.onClusterEvent?.({ updatedAt: Date.now(), reason });
+  }
+
+  private async ensureClusterState(): Promise<CachedClusterState> {
+    if (this.cachedCluster) {
+      return this.cachedCluster;
+    }
+    return this.refreshClusterState();
+  }
+
+  async refreshClusterState(): Promise<CachedClusterState> {
+    const now = Date.now();
+    const localHomes = this.runtimeStore.resolveLocalHomes();
+    const sshRecords = this.sshStore.list();
+
+    const usedPlainBotIds = new Set<string>();
+    const allocateBotId = (hostId: string, folderId: string): string => {
+      if (!usedPlainBotIds.has(folderId)) {
+        usedPlainBotIds.add(folderId);
+        return folderId;
+      }
+      return `${hostId}:${folderId}`;
+    };
+
+    const localResultsPromise = Promise.all(
+      localHomes.map((home) =>
+        collectLocalHostSnapshot({
+          hostId: home.hostId,
+          potsHome: home.physicalPath,
+          homeDir: this.homeDir,
+          activeRestartFolderKeys: this.opsManager.getActiveRestartFolderKeys(),
+          allocateBotId: (_h, f) => f,
+          now,
+        }),
+      ),
+    );
+
+    const sshResultsPromise = Promise.all(
+      sshRecords.map(async (record) => {
+        const result = await collectSshHostSnapshot({
+          record,
+          context: this.sshContext(),
+          allocateBotId: (_h, f) => f,
+          cachedSnapshot: this.sshSnapshotCache.get(record.id),
+          now,
+        });
+        this.sshSnapshotCache.set(record.id, result);
+        return { record, result };
+      }),
+    );
+
+    const [localResults, sshResults] = await Promise.all([localResultsPromise, sshResultsPromise]);
+
+    const hosts: Host[] = [];
+    const rawBots: Bot[] = [];
+    const localHostPathById = new Map<string, string>();
+    const remoteHostById = new Map<string, PersistedSshHostRecord>();
+    const localBotById = new Map<string, LocalBotDescriptor>();
+    const remoteBotById = new Map<string, RemoteBotRef>();
+    const placeFactsByBotId = new Map<string, readonly RawPlaceTrafficFact[]>();
+    const collaborationEventsByBotId = new Map<string, readonly RawChannelEventFact[]>();
+    const wakeSourcesByBotId = new Map<string, readonly RawWakeSourceFact[]>();
+
+    for (let i = 0; i < localResults.length; i += 1) {
+      const res = localResults[i];
+      const home = localHomes[i];
+      hosts.push(res.host);
+      localHostPathById.set(res.host.id, home.physicalPath);
+
+      for (let j = 0; j < res.bots.length; j += 1) {
+        const bot = res.bots[j];
+        const desc = res.botDescriptors[j];
+        const finalId = allocateBotId(res.host.id, desc.folderId);
+        rawBots.push({ ...bot, id: finalId });
+        localBotById.set(finalId, { ...desc, botId: finalId });
+        placeFactsByBotId.set(finalId, res.placeFactsByBotId.get(bot.id) ?? []);
+        collaborationEventsByBotId.set(finalId, res.collaborationEventsByBotId.get(bot.id) ?? []);
+        wakeSourcesByBotId.set(finalId, res.wakeSourcesByBotId.get(bot.id) ?? []);
+      }
+    }
+
+    for (const { record, result } of sshResults) {
+      hosts.push(result.host);
+      remoteHostById.set(record.id, record);
+      for (const bot of result.bots) {
+        const folderId = bot.folderId ?? bot.id;
+        const finalId = allocateBotId(record.id, folderId);
+        const allocatedBot: Bot = { ...bot, id: finalId, folderId };
+        rawBots.push(allocatedBot);
+        remoteBotById.set(finalId, { botId: finalId, folderId, record, bot: allocatedBot });
+        placeFactsByBotId.set(finalId, result.placeFactsByBotId.get(bot.id) ?? []);
+        collaborationEventsByBotId.set(finalId, result.collaborationEventsByBotId.get(bot.id) ?? []);
+        wakeSourcesByBotId.set(finalId, result.wakeSourcesByBotId.get(bot.id) ?? []);
+      }
+    }
+
+    const topology = buildClusterTopology({
+      hosts,
+      bots: rawBots,
+      placeFactsByBotId,
+      collaborationEventsByBotId,
+      wakeSourcesByBotId,
+      now,
+    });
+
+    const state: CachedClusterState = {
+      snapshot: {
+        hosts,
+        bots: topology.bots,
+        channels: topology.channels,
+        edges: topology.edges,
+      },
+      interBotMessages: topology.interBotMessages,
+      localHostPathById,
+      remoteHostById,
+      localBotById,
+      remoteBotById,
+      updatedAt: now,
+    };
+    this.cachedCluster = state;
+    return state;
+  }
+
+  async getRuntimeConfig(): Promise<AppRuntimeConfig> {
+    const resolvedHomes = this.runtimeStore.resolveLocalHomes();
+    const summaries = resolvedHomes.map((home) =>
+      probeLocalHomeSummary({
+        hostId: home.hostId,
+        physicalPath: home.physicalPath,
+        displayPath: home.displayPath,
+      }),
+    );
+    return this.runtimeStore.buildRuntimeConfig(summaries);
+  }
+
+  async updateRuntimeConfig(patch: AppRuntimeConfigPatch): Promise<AppRuntimeConfig> {
+    const updated = this.runtimeStore.updateConfig(patch, (homes) =>
+      homes.map((home) =>
+        probeLocalHomeSummary({
+          hostId: home.hostId,
+          physicalPath: home.physicalPath,
+          displayPath: home.displayPath,
+        }),
+      ),
+    );
+    this.cachedCluster = undefined;
+    this.emitClusterEvent('config');
+    return updated;
+  }
+
+  async getClusterSnapshot(): Promise<GlobalClusterSnapshot> {
+    const state = await this.refreshClusterState();
+    return state.snapshot;
+  }
+
+  async getBotDetail(botId: string): Promise<BotDetailBundle> {
+    const state = await this.ensureClusterState();
+    const localDesc = state.localBotById.get(botId);
+    if (localDesc) {
+      const detail = await collectLocalBotDetail({
+        descriptor: localDesc,
+        homeDir: this.homeDir,
+        now: Date.now(),
+      });
+      const interBotMessages = state.interBotMessages.filter(
+        (msg) => msg.fromBotId === botId || msg.toBotId === botId,
+      );
+      return {
+        ...detail.bundle,
+        interBotMessages,
+      };
+    }
+
+    const remoteRef = state.remoteBotById.get(botId);
+    if (remoteRef) {
+      const bundle = await collectSshRemoteBotDetail({
+        record: remoteRef.record,
+        folderId: remoteRef.folderId,
+        botId: remoteRef.botId,
+        context: this.sshContext(),
+        now: Date.now(),
+      });
+      const interBotMessages = state.interBotMessages.filter(
+        (msg) => msg.fromBotId === botId || msg.toBotId === botId,
+      );
+      return {
+        ...bundle,
+        interBotMessages,
+      };
+    }
+
+    throw createIpcError('ERR_NOT_FOUND', `未找到 Bot: ${botId}`);
+  }
+
+  async getConversationPageDetail(
+    botId: string,
+    query?: ConversationPageQuery,
+  ): Promise<ConversationPageDetail> {
+    const state = await this.ensureClusterState();
+    const localDesc = state.localBotById.get(botId);
+    if (localDesc) {
+      return collectLocalConversationPage({
+        descriptor: localDesc,
+        query: query ?? {},
+      });
+    }
+    const remoteRef = state.remoteBotById.get(botId);
+    if (remoteRef) {
+      return collectSshRemoteConversationPage({
+        record: remoteRef.record,
+        folderId: remoteRef.folderId,
+        botId: remoteRef.botId,
+        query: query ?? {},
+        context: this.sshContext(),
+      });
+    }
+    throw createIpcError('ERR_NOT_FOUND', `未找到 Bot 会话: ${botId}`);
+  }
+
+  async getSubagentTree(
+    botId: string,
+    filter?: SubagentTreeFilter,
+  ): Promise<readonly SubagentTaskNode[]> {
+    const state = await this.ensureClusterState();
+    const localDesc = state.localBotById.get(botId);
+    if (localDesc) {
+      return collectLocalSubagentTree({
+        descriptor: localDesc,
+        homeDir: this.homeDir,
+        filter: filter ?? {},
+        now: Date.now(),
+      });
+    }
+    const remoteRef = state.remoteBotById.get(botId);
+    if (remoteRef) {
+      return collectSshRemoteSubagentTree({
+        record: remoteRef.record,
+        folderId: remoteRef.folderId,
+        botId: remoteRef.botId,
+        filter: filter ?? {},
+        context: this.sshContext(),
+        now: Date.now(),
+      });
+    }
+    throw createIpcError('ERR_NOT_FOUND', `未找到 Bot: ${botId}`);
+  }
+
+  async getSubagentSessionDetail(botId: string, childId: string): Promise<SubagentSessionDetail> {
+    const state = await this.ensureClusterState();
+    const localDesc = state.localBotById.get(botId);
+    if (localDesc) {
+      return collectLocalSubagentSession({
+        descriptor: localDesc,
+        childId,
+        homeDir: this.homeDir,
+        now: Date.now(),
+      });
+    }
+    const remoteRef = state.remoteBotById.get(botId);
+    if (remoteRef) {
+      return collectSshRemoteSubagentSession({
+        record: remoteRef.record,
+        folderId: remoteRef.folderId,
+        botId: remoteRef.botId,
+        childId,
+        context: this.sshContext(),
+        now: Date.now(),
+      });
+    }
+    throw createIpcError('ERR_NOT_FOUND', `未找到 Bot ${botId} 的子 Agent ${childId}`);
+  }
+
+  async getAllInterBotMessages(): Promise<readonly InterBotMessage[]> {
+    const state = await this.ensureClusterState();
+    return state.interBotMessages;
+  }
+
+  async getChannelOverview(channelId: string): Promise<ChannelOverviewBundle> {
+    const state = await this.ensureClusterState();
+    const channel = state.snapshot.channels.find((item) => item.id === channelId);
+    if (!channel) {
+      throw createIpcError('ERR_NOT_FOUND', `未找到 Channel 端点: ${channelId}`);
+    }
+
+    const placesByBotId = new Map<string, readonly ChannelPlaceItem[]>();
+    const messagesByBotId = new Map<string, readonly ChannelMessage[]>();
+
+    await Promise.all(
+      channel.connectedBotIds.map(async (botId) => {
+        const localDesc = state.localBotById.get(botId);
+        if (localDesc) {
+          try {
+            const detail = await collectLocalBotDetail({
+              descriptor: localDesc,
+              homeDir: this.homeDir,
+              now: Date.now(),
+            });
+            placesByBotId.set(botId, detail.bundle.channelPlaces);
+            messagesByBotId.set(botId, detail.bundle.channelMessages);
+          } catch {
+            // 单 Bot 读取降级不影响频道总览
+          }
+          return;
+        }
+        const remoteRef = state.remoteBotById.get(botId);
+        if (!remoteRef) return;
+        try {
+          const bundle = await collectSshRemoteBotDetail({
+            record: remoteRef.record,
+            folderId: remoteRef.folderId,
+            botId: remoteRef.botId,
+            context: this.sshContext(),
+            now: Date.now(),
+          });
+          placesByBotId.set(botId, bundle.channelPlaces);
+          messagesByBotId.set(botId, bundle.channelMessages);
+        } catch {
+          // 远端单 Bot 降级不影响频道总览
+        }
+      }),
+    );
+
+    return buildChannelOverviewBundle({
+      channel,
+      allChannels: state.snapshot.channels,
+      hosts: state.snapshot.hosts,
+      bots: state.snapshot.bots,
+      placesByBotId,
+      messagesByBotId,
+    });
+  }
+
+  async getGlobalTokensMetric(): Promise<TokenUsageMetric> {
+    const state = await this.ensureClusterState();
+    const now = Date.now();
+    const metrics: TokenUsageMetric[] = [];
+    for (const desc of state.localBotById.values()) {
+      metrics.push(collectLocalBotTokensMetric({ descriptor: desc, now }));
+    }
+    const remoteMetrics = await Promise.all(
+      [...state.remoteHostById.values()].map(async (record) => {
+        try {
+          return await collectSshHostTokensMetric({
+            record,
+            context: this.sshContext(),
+            now,
+          });
+        } catch {
+          return undefined;
+        }
+      }),
+    );
+    for (const metric of remoteMetrics) {
+      if (metric) {
+        metrics.push(metric);
+      }
+    }
+    return mergeTokenUsageMetrics(metrics);
+  }
+
+  async getSshCandidates(): Promise<readonly SshCandidateHost[]> {
+    const sshConfigPath =
+      this.env.POTS_UI_SSH_CONFIG_PATH ?? path.join(this.homeDir, '.ssh', 'config');
+    const existingAliases = new Set(this.sshStore.list().map((item) => item.alias));
+    let defaultUser = 'root';
+    try {
+      defaultUser = os.userInfo().username || 'root';
+    } catch {
+      defaultUser = this.env.USER || 'root';
+    }
+    return parseSshConfigCandidates({
+      sshConfigPath,
+      homeDir: this.homeDir,
+      defaultUser,
+      existingAliases,
+    });
+  }
+
+  async scanLocalPots(
+    hostId?: string,
+  ): Promise<{ readonly host: Host; readonly scannedBots: number }> {
+    const state = await this.refreshClusterState();
+    const targetId = hostId ?? 'local';
+    const host = state.snapshot.hosts.find((item) => item.id === targetId);
+    if (!host) {
+      throw createIpcError('ERR_NOT_FOUND', `未找到本地主机: ${targetId}`);
+    }
+    const scannedBots = state.snapshot.bots.filter((bot) => bot.hostId === host.id).length;
+    this.emitClusterEvent('scan');
+    return { host, scannedBots };
+  }
+
+  async testSshConnection(input: SshConnectionInput): Promise<SshTestResult> {
+    validateSshConnectionInput(input);
+    return executeSshTestConnection({
+      input,
+      context: this.sshContext(),
+    });
+  }
+
+  async addSshHost(input: SshConnectionInput): Promise<{
+    readonly host: Host;
+    readonly addedBots: readonly Bot[];
+    readonly addedEdges: readonly TopologyEdge[];
+  }> {
+    validateSshConnectionInput(input);
+    const record = this.sshStore.upsert(input);
+    const state = await this.refreshClusterState();
+    const host = state.snapshot.hosts.find((item) => item.id === record.id);
+    if (!host) {
+      throw createIpcError('ERR_NOT_FOUND', `未能加载新增 SSH 主机: ${record.alias}`);
+    }
+    const addedBots = state.snapshot.bots.filter((bot) => bot.hostId === host.id);
+    const addedBotIds = new Set(addedBots.map((bot) => bot.id));
+    const addedEdges = state.snapshot.edges.filter(
+      (edge) => addedBotIds.has(edge.targetId) || addedBotIds.has(edge.sourceId),
+    );
+    this.emitClusterEvent('config');
+    return { host, addedBots, addedEdges };
+  }
+
+  async removeSshHost(hostId: string): Promise<void> {
+    const removed = this.sshStore.remove(hostId);
+    if (!removed) {
+      throw createIpcError('ERR_NOT_FOUND', `未找到 SSH 主机: ${hostId}`);
+    }
+    this.sshSnapshotCache.delete(hostId);
+    this.cachedCluster = undefined;
+    this.emitClusterEvent('config');
+  }
+
+  async restartBot(botId: string): Promise<Bot> {
+    const state = await this.ensureClusterState();
+    const localDesc = state.localBotById.get(botId);
+    if (localDesc) {
+      const updatedBot = await this.opsManager.restartLocalBot({
+        hostId: localDesc.hostId,
+        potsHome: localDesc.potsHome,
+        folderId: localDesc.folderId,
+        botId: localDesc.botId,
+        allocateBotId: (_h, f) => (f === localDesc.folderId ? localDesc.botId : f),
+        options: {
+          env: this.env,
+          homeDir: this.homeDir,
+          stopWaitMs: this.opsStopWaitMs,
+          startWaitMs: this.opsStartWaitMs,
+        },
+      });
+      await this.refreshClusterState();
+      this.emitClusterEvent('ops');
+      return updatedBot;
+    }
+
+    const remoteRef = state.remoteBotById.get(botId);
+    if (remoteRef) {
+      const restartedBot = await restartSshRemoteBot({
+        record: remoteRef.record,
+        folderId: remoteRef.folderId,
+        botId: remoteRef.botId,
+        context: this.sshContext(),
+        stopWaitMs: this.opsStopWaitMs,
+        startWaitMs: this.opsStartWaitMs,
+      });
+      const nextState = await this.refreshClusterState();
+      const updated = nextState.snapshot.bots.find((bot) => bot.id === botId) ?? restartedBot;
+      this.emitClusterEvent('ops');
+      return updated;
+    }
+
+    throw createIpcError('ERR_NOT_FOUND', `未找到 Bot: ${botId}`);
+  }
+
+  async restartHostGateway(hostId: string): Promise<{
+    readonly host: Host;
+    readonly updatedBots: readonly Bot[];
+  }> {
+    const state = await this.ensureClusterState();
+    const localPath = state.localHostPathById.get(hostId);
+    if (localPath) {
+      assertMutablePotsHome({
+        connectionMode: 'local',
+        potsHome: localPath,
+        env: this.env,
+        homeDir: this.homeDir,
+      });
+
+      const folderToBotId = new Map<string, string>();
+      for (const desc of state.localBotById.values()) {
+        if (desc.hostId === hostId) {
+          folderToBotId.set(desc.folderId, desc.botId);
+        }
+      }
+
+      const result = await this.opsManager.restartLocalGateway({
+        hostId,
+        potsHome: localPath,
+        allocateBotId: (_h, folderId) => folderToBotId.get(folderId) ?? folderId,
+        options: {
+          env: this.env,
+          homeDir: this.homeDir,
+          stopWaitMs: this.opsStopWaitMs,
+          startWaitMs: this.opsStartWaitMs,
+        },
+      });
+      await this.refreshClusterState();
+      this.emitClusterEvent('ops');
+      return result;
+    }
+
+    const remoteRecord = state.remoteHostById.get(hostId);
+    if (remoteRecord) {
+      const folderToBotId: Record<string, string> = {};
+      for (const ref of state.remoteBotById.values()) {
+        if (ref.record.id === hostId) {
+          folderToBotId[ref.folderId] = ref.botId;
+        }
+      }
+      const result = await restartSshRemoteGateway({
+        record: remoteRecord,
+        folderToBotId,
+        context: this.sshContext(),
+        stopWaitMs: this.opsStopWaitMs,
+        startWaitMs: this.opsStartWaitMs,
+        now: Date.now(),
+      });
+      const nextState = await this.refreshClusterState();
+      const refreshedHost = nextState.snapshot.hosts.find((item) => item.id === hostId) ?? result.host;
+      const refreshedBots = nextState.snapshot.bots.filter((bot) => bot.hostId === hostId);
+      this.emitClusterEvent('ops');
+      return {
+        host: refreshedHost,
+        updatedBots: refreshedBots.length > 0 ? refreshedBots : result.updatedBots,
+      };
+    }
+
+    throw createIpcError('ERR_NOT_FOUND', `未找到可重启的主机: ${hostId}`);
+  }
+
+  getPollIntervalMs(): number {
+    return this.runtimeStore.resolvePollIntervalMs();
+  }
+}
+
+export function registerPotsIpcHandlers(params: {
+  readonly ipcMain: IpcMain;
+  readonly service: PotsBackendService;
+  readonly getWindows: () => readonly BrowserWindow[];
+}): { readonly dispose: () => void } {
+  const { ipcMain, service, getWindows } = params;
+
+  ipcMain.handle(POTS_IPC_CHANNELS.RUNTIME_GET_CONFIG, async () => service.getRuntimeConfig());
+
+  ipcMain.handle(POTS_IPC_CHANNELS.RUNTIME_UPDATE_CONFIG, async (_event, patch: unknown) =>
+    service.updateRuntimeConfig(parseRuntimeConfigPatch(patch)),
+  );
+
+  ipcMain.handle(POTS_IPC_CHANNELS.CLUSTER_GET_SNAPSHOT, async () => service.getClusterSnapshot());
+
+  ipcMain.handle(POTS_IPC_CHANNELS.CLUSTER_GET_INTERBOT_MESSAGES, async () =>
+    service.getAllInterBotMessages(),
+  );
+
+  ipcMain.handle(POTS_IPC_CHANNELS.CLUSTER_GET_GLOBAL_TOKENS, async () =>
+    service.getGlobalTokensMetric(),
+  );
+
+  ipcMain.handle(POTS_IPC_CHANNELS.CHANNEL_GET_OVERVIEW, async (_event, channelId: unknown) =>
+    service.getChannelOverview(requireNonEmptyString(channelId, 'channelId')),
+  );
+
+  ipcMain.handle(POTS_IPC_CHANNELS.BOT_GET_DETAIL, async (_event, botId: unknown) =>
+    service.getBotDetail(requireNonEmptyString(botId, 'botId')),
+  );
+
+  ipcMain.handle(
+    POTS_IPC_CHANNELS.BOT_GET_CONVERSATION_PAGE,
+    async (_event, botId: unknown, query: unknown) =>
+      service.getConversationPageDetail(
+        requireNonEmptyString(botId, 'botId'),
+        parseConversationPageQuery(query),
+      ),
+  );
+
+  ipcMain.handle(
+    POTS_IPC_CHANNELS.BOT_GET_SUBAGENT_TREE,
+    async (_event, botId: unknown, filter: unknown) =>
+      service.getSubagentTree(
+        requireNonEmptyString(botId, 'botId'),
+        parseSubagentTreeFilter(filter),
+      ),
+  );
+
+  ipcMain.handle(
+    POTS_IPC_CHANNELS.BOT_GET_SUBAGENT_SESSION,
+    async (_event, botId: unknown, childId: unknown) =>
+      service.getSubagentSessionDetail(
+        requireNonEmptyString(botId, 'botId'),
+        requireNonEmptyString(childId, 'childId'),
+      ),
+  );
+
+  ipcMain.handle(POTS_IPC_CHANNELS.HOST_SCAN_LOCAL, async (_event, hostId: unknown) =>
+    service.scanLocalPots(parseOptionalString(hostId, 'hostId')),
+  );
+
+  ipcMain.handle(POTS_IPC_CHANNELS.SSH_GET_CANDIDATES, async () => service.getSshCandidates());
+
+  ipcMain.handle(POTS_IPC_CHANNELS.SSH_TEST_CONNECTION, async (_event, input: unknown) =>
+    service.testSshConnection(parseSshConnectionInput(input)),
+  );
+
+  ipcMain.handle(POTS_IPC_CHANNELS.SSH_ADD_HOST, async (_event, input: unknown) =>
+    service.addSshHost(parseSshConnectionInput(input)),
+  );
+
+  ipcMain.handle(POTS_IPC_CHANNELS.SSH_REMOVE_HOST, async (_event, hostId: unknown) =>
+    service.removeSshHost(requireNonEmptyString(hostId, 'hostId')),
+  );
+
+  ipcMain.handle(POTS_IPC_CHANNELS.OPS_RESTART_BOT, async (_event, botId: unknown) =>
+    service.restartBot(requireNonEmptyString(botId, 'botId')),
+  );
+
+  ipcMain.handle(POTS_IPC_CHANNELS.OPS_RESTART_GATEWAY, async (_event, hostId: unknown) =>
+    service.restartHostGateway(requireNonEmptyString(hostId, 'hostId')),
+  );
+
+  // 单飞后台轮询：避免远端高延迟导致轮询重叠，窗口全部隐藏或最小化时自动休眠
+  let pollingInFlight = false;
+  let timer: NodeJS.Timeout | undefined;
+  let disposed = false;
+
+  const broadcast = (event: ClusterUpdatedEvent): void => {
+    for (const win of getWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send(POTS_IPC_CHANNELS.EVENT_CLUSTER_UPDATED, event);
+      }
+    }
+  };
+
+  const scheduleNext = (): void => {
+    if (disposed) return;
+    timer = setTimeout(() => {
+      void runPollTick();
+    }, service.getPollIntervalMs());
+  };
+
+  const runPollTick = async (): Promise<void> => {
+    if (disposed) return;
+    const activeWindows = getWindows().filter(
+      (win) => !win.isDestroyed() && win.isVisible() && !win.isMinimized(),
+    );
+    if (activeWindows.length === 0 || pollingInFlight) {
+      scheduleNext();
+      return;
+    }
+    pollingInFlight = true;
+    try {
+      await service.refreshClusterState();
+      broadcast({ updatedAt: Date.now(), reason: 'poll' });
+    } catch {
+      // 后台轮询单次异常不中断主进程
+    } finally {
+      pollingInFlight = false;
+      scheduleNext();
+    }
+  };
+
+  scheduleNext();
+
+  return {
+    dispose: () => {
+      disposed = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      for (const channel of Object.values(POTS_IPC_CHANNELS)) {
+        if (channel !== POTS_IPC_CHANNELS.EVENT_CLUSTER_UPDATED) {
+          ipcMain.removeHandler(channel);
+        }
+      }
+    },
+  };
+}
