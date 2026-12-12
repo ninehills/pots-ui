@@ -2733,8 +2733,7 @@ function buildSubagentTreeInternal(params: {
     const activeSubmissionsCount = convSubmissions.filter(
       (sub) => sub.rawStatus === 'queued' || sub.rawStatus === 'placed',
     ).length;
-    const latestSubmission =
-      convSubmissions.length > 0 ? convSubmissions[convSubmissions.length - 1] : undefined;
+    const latestSubmission = convSubmissions[0];
     const latestSubmissionFailureReason = latestSubmission?.failureReason;
 
     let lastAssistantStopReason: string | undefined;
@@ -2842,6 +2841,7 @@ function buildSubagentTreeInternal(params: {
       Boolean(failedRaw) ||
       reporterInfo.outcome === 'failed' ||
       (latestSubmissionFailureReason !== undefined && latestSubmissionFailureReason !== 'aborted') ||
+      latestSubmission?.rawStatus === 'unanswered' ||
       routineRun?.result === 'error' ||
       routineRun?.result === 'timeout' ||
       lastAssistantStopReason === 'error'
@@ -3216,7 +3216,6 @@ function readRoutines(db: DatabaseSync, tables: ReadonlySet<string>): BotRoutine
 function readRecentWakes(
   db: DatabaseSync,
   tables: ReadonlySet<string>,
-  traces: readonly SpanTrace[],
 ): BotWakeRecord[] {
   if (!tables.has('bot_wakes')) {
     return [];
@@ -3226,16 +3225,6 @@ function readRecentWakes(
     const pendingRows = db.prepare('SELECT id FROM gw_pending_wakes').all() as { readonly id: string }[];
     for (const row of pendingRows) {
       pendingIds.add(row.id);
-    }
-  }
-
-  const traceIdBySubmission = new Map<string, string>();
-  for (const trace of traces) {
-    for (const span of trace.spans) {
-      const subId = span.attributes.submission ?? span.attributes['submission.id'];
-      if (subId !== undefined) {
-        traceIdBySubmission.set(String(subId), trace.traceId);
-      }
     }
   }
 
@@ -3249,6 +3238,58 @@ function readRecentWakes(
       readonly text: string;
       readonly submission: string | null;
     }[];
+
+  const traceIdBySubmission = new Map<string, string>();
+  if (tables.has('gw_spans')) {
+    const submissionIds = [
+      ...new Set(
+        rows
+          .map((row) => row.submission)
+          .filter((submission): submission is string => typeof submission === 'string' && submission.length > 0),
+      ),
+    ];
+    if (submissionIds.length > 0) {
+      const submissionSet = new Set(submissionIds);
+      const placeholders = submissionIds.map(() => '?').join(', ');
+      const spanRows = db
+        .prepare(
+          `SELECT
+             trace_id,
+             CAST(json_extract(attributes, '$.submission') AS TEXT) AS sub_attr,
+             CAST(json_extract(attributes, '$."submission.id"') AS TEXT) AS sub_id_attr
+           FROM gw_spans
+           WHERE attributes IS NOT NULL
+             AND json_valid(attributes) = 1
+             AND (
+               CAST(json_extract(attributes, '$.submission') AS TEXT) IN (${placeholders})
+               OR CAST(json_extract(attributes, '$."submission.id"') AS TEXT) IN (${placeholders})
+             )
+           ORDER BY CASE WHEN name = 'wake' THEN 0 ELSE 1 END ASC, start_at DESC`,
+        )
+        .all(...submissionIds, ...submissionIds) as {
+          readonly trace_id: string;
+          readonly sub_attr: string | null;
+          readonly sub_id_attr: string | null;
+        }[];
+
+      for (const spanRow of spanRows) {
+        if (
+          spanRow.sub_attr &&
+          submissionSet.has(spanRow.sub_attr) &&
+          !traceIdBySubmission.has(spanRow.sub_attr)
+        ) {
+          traceIdBySubmission.set(spanRow.sub_attr, spanRow.trace_id);
+        }
+        if (
+          spanRow.sub_id_attr &&
+          submissionSet.has(spanRow.sub_id_attr) &&
+          !traceIdBySubmission.has(spanRow.sub_id_attr)
+        ) {
+          traceIdBySubmission.set(spanRow.sub_id_attr, spanRow.trace_id);
+        }
+      }
+    }
+  }
 
   return rows.map((row) => {
     const traceId = row.submission ? traceIdBySubmission.get(row.submission) : undefined;
@@ -3946,7 +3987,7 @@ export function readBotSqliteDetail(params: {
       activeChildren,
       pendingTimers: readTimers(db, tables),
       routines: readRoutines(db, tables),
-      recentWakes: readRecentWakes(db, tables, traces),
+      recentWakes: readRecentWakes(db, tables),
     };
 
     const { channelPlaces, channelMessages, collaborationEvents } = readChannelPlacesAndMessages({

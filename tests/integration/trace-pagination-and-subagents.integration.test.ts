@@ -1,4 +1,6 @@
 import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { PotsBackendService } from '../../src/main/ipcHandlers.js';
 import {
@@ -161,6 +163,197 @@ describe('trace-pagination-and-subagents integration', () => {
       expect(byId.get('sc-stopped-child')?.status).toBe('stopped');
     } finally {
       offlineSvc.dispose();
+    }
+  });
+
+  it('resolves recentWakes traceId directly from gw_spans beyond page 1 and prefers wake spans', async () => {
+    const fixture = await createShowcaseClusterFixture({ withGateway: true });
+    handles.push(fixture);
+
+    const dbPath = path.join(fixture.potsHomes[0], 'bots', 'coordinator', 'bot.sqlite');
+    const db = new DatabaseSync(dbPath);
+    try {
+      const now = Date.now();
+      db.prepare('UPDATE gw_spans SET attributes = ? WHERE span_id = ?').run(
+        JSON.stringify({ reason: 'mention', place: 'discord:#2000001', submission: 'sub-page2-wake' }),
+        'sp-29-root',
+      );
+      db.prepare('UPDATE gw_spans SET attributes = ? WHERE span_id = ?').run(
+        JSON.stringify({ 'conversation.id': 1, 'submission.type': 'input', 'submission.id': 'sub-page2-wake' }),
+        'sp-28-root',
+      );
+      db.prepare('UPDATE gw_spans SET attributes = ? WHERE span_id = ?').run(
+        JSON.stringify({ 'conversation.id': 1, 'submission.type': 'input', 'submission.id': 'sub-page2-submit' }),
+        'sp-32-root',
+      );
+
+      const insertWake = db.prepare(
+        'INSERT INTO bot_wakes (id, at, reason, place, text, submission) VALUES (?, ?, ?, ?, ?, ?)',
+      );
+      insertWake.run(
+        'wake-page2-mention',
+        now - 10_000,
+        'mention',
+        'discord:#2000001',
+        'Cross-page wake preferring wake span',
+        'sub-page2-wake',
+      );
+      insertWake.run(
+        'wake-page2-submit',
+        now - 20_000,
+        'timer',
+        'discord:#2000001',
+        'Cross-page wake falling back to submission.id span',
+        'sub-page2-submit',
+      );
+    } finally {
+      db.close();
+    }
+
+    const service = new PotsBackendService({
+      userDataDir: fixture.userDataDir,
+      homeDir: os.homedir(),
+      env: {
+        ...process.env,
+        POTS_UI_LOCAL_HOMES: JSON.stringify(fixture.potsHomes),
+        POTS_UI_TEST_MODE: '1',
+        POTS_UI_PROTECT_REAL_HOME: '1',
+      },
+    });
+
+    try {
+      const detail = await service.getBotDetail('coordinator');
+      expect(detail.traces).toHaveLength(20);
+      expect(detail.traces.some((t) => t.traceId === 'tr-showcase-029')).toBe(false);
+      expect(detail.traces.some((t) => t.traceId === 'tr-showcase-032')).toBe(false);
+
+      const wakePreferred = detail.liveSession.recentWakes.find((w) => w.id === 'wake-page2-mention');
+      const wakeFallback = detail.liveSession.recentWakes.find((w) => w.id === 'wake-page2-submit');
+      expect(wakePreferred?.traceId).toBe('tr-showcase-029');
+      expect(wakeFallback?.traceId).toBe('tr-showcase-032');
+
+      const focused = await service.getBotTracePage('coordinator', {
+        page: 1,
+        pageSize: 20,
+        focusTraceId: wakePreferred?.traceId,
+      });
+      expect(focused.page).toBe(2);
+      expect(focused.focusedTrace?.traceId).toBe('tr-showcase-029');
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it('derives subagent terminal status from the latest descending submission in multi-round conversations', async () => {
+    const recoveredFixture = await createShowcaseClusterFixture({ withGateway: false });
+    handles.push(recoveredFixture);
+
+    const recoveredDbPath = path.join(recoveredFixture.potsHomes[0], 'bots', 'coordinator', 'bot.sqlite');
+    const recoveredDb = new DatabaseSync(recoveredDbPath);
+    try {
+      const insertSub = recoveredDb.prepare(
+        'INSERT INTO pi_submissions (id, conversation_id, request_id, status, record) VALUES (?, ?, ?, ?, ?)',
+      );
+      insertSub.run(
+        9001,
+        103,
+        'req-old-aborted',
+        'unanswered',
+        JSON.stringify({ type: 'input', reason: 'aborted', detail: 'Interrupted first turn' }),
+      );
+      insertSub.run(
+        9002,
+        103,
+        'req-new-done',
+        'done',
+        JSON.stringify({ type: 'input', entry: 1, answer: 2 }),
+      );
+    } finally {
+      recoveredDb.close();
+    }
+
+    const recoveredSvc = new PotsBackendService({
+      userDataDir: recoveredFixture.userDataDir,
+      homeDir: os.homedir(),
+      env: {
+        ...process.env,
+        POTS_UI_LOCAL_HOMES: JSON.stringify(recoveredFixture.potsHomes),
+        POTS_UI_TEST_MODE: '1',
+        POTS_UI_PROTECT_REAL_HOME: '1',
+      },
+    });
+
+    try {
+      const tree = await recoveredSvc.getSubagentTree('coordinator');
+      const byId = new Map<string, (typeof tree)[number]>();
+      const walk = (nodes: typeof tree): void => {
+        for (const n of nodes) {
+          byId.set(n.childId, n);
+          walk(n.children);
+        }
+      };
+      walk(tree);
+
+      expect(byId.get('sc-grandchild-done')?.status).toBe('completed');
+      expect(byId.get('sc-grandchild-done')?.isActive).toBe(false);
+    } finally {
+      recoveredSvc.dispose();
+    }
+
+    const regressedFixture = await createShowcaseClusterFixture({ withGateway: false });
+    handles.push(regressedFixture);
+
+    const regressedDbPath = path.join(regressedFixture.potsHomes[0], 'bots', 'coordinator', 'bot.sqlite');
+    const regressedDb = new DatabaseSync(regressedDbPath);
+    try {
+      const insertSub = regressedDb.prepare(
+        'INSERT INTO pi_submissions (id, conversation_id, request_id, status, record) VALUES (?, ?, ?, ?, ?)',
+      );
+      insertSub.run(
+        9003,
+        103,
+        'req-old-done',
+        'done',
+        JSON.stringify({ type: 'input', entry: 1, answer: 2 }),
+      );
+      insertSub.run(
+        9004,
+        103,
+        'req-new-unanswered',
+        'unanswered',
+        JSON.stringify({ type: 'input' }),
+      );
+    } finally {
+      regressedDb.close();
+    }
+
+    const regressedSvc = new PotsBackendService({
+      userDataDir: regressedFixture.userDataDir,
+      homeDir: os.homedir(),
+      env: {
+        ...process.env,
+        POTS_UI_LOCAL_HOMES: JSON.stringify(regressedFixture.potsHomes),
+        POTS_UI_TEST_MODE: '1',
+        POTS_UI_PROTECT_REAL_HOME: '1',
+      },
+    });
+
+    try {
+      const tree = await regressedSvc.getSubagentTree('coordinator');
+      const byId = new Map<string, (typeof tree)[number]>();
+      const walk = (nodes: typeof tree): void => {
+        for (const n of nodes) {
+          byId.set(n.childId, n);
+          walk(n.children);
+        }
+      };
+      walk(tree);
+
+      expect(byId.get('sc-grandchild-done')?.status).not.toBe('completed');
+      expect(byId.get('sc-grandchild-done')?.status).toBe('failed');
+      expect(byId.get('sc-grandchild-done')?.isActive).toBe(false);
+    } finally {
+      regressedSvc.dispose();
     }
   });
 });
