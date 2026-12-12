@@ -2,7 +2,13 @@ import { memo } from 'react';
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react';
 import { RotateCcw } from 'lucide-react';
 import type { Bot } from '../../types/pots';
-import { formatTokensCompact, getContextUsageMetrics, getJudgeShortLabel } from '../../utils/format';
+import {
+  formatTokensCompact,
+  formatUsd,
+  getContextUsageMetrics,
+  getCostSourceMeta,
+  getJudgeShortLabel,
+} from '../../utils/format';
 import { StatusDot, StatusPill } from '../common/StatusBadge';
 
 export interface BotCardNodeData extends Record<string, unknown> {
@@ -39,6 +45,8 @@ export const BotCardNode = memo(function BotCardNode({ data }: NodeProps<BotCard
     bot.tokenSummary24h.totalInputTokens > 0
       ? Math.round((bot.tokenSummary24h.cacheReadTokens / bot.tokenSummary24h.totalInputTokens) * 100)
       : 0;
+  const costSourceMeta = getCostSourceMeta(bot.tokenSummary24h.costSource);
+  const cost24hText = formatUsd(bot.tokenSummary24h.costUsd);
 
   const isError = bot.status === 'error';
   const isOffline = bot.status === 'offline';
@@ -181,8 +189,12 @@ export const BotCardNode = memo(function BotCardNode({ data }: NodeProps<BotCard
       </div>
 
       <div className="h-[20px] flex items-center justify-between gap-1 font-mono-tech text-[10px] leading-none">
-        <span className="ellipsis-line" style={{ color: 'var(--text-muted)' }}>
-          24h: {formatTokensCompact(total24hTokens)} · {cacheRate}% cache
+        <span
+          className="ellipsis-line"
+          style={{ color: 'var(--text-muted)' }}
+          title={`近 24h: ${formatTokensCompact(total24hTokens)} tokens · 缓存命中 ${cacheRate}% · 等效费用 ${cost24hText}${costSourceMeta ? ` (${costSourceMeta.label})` : ''}`}
+        >
+          24h: {formatTokensCompact(total24hTokens)} · {cacheRate}% · {cost24hText}
         </span>
         {rightMicroBadge && (
           <span
@@ -211,7 +223,7 @@ export const BotCardNode = memo(function BotCardNode({ data }: NodeProps<BotCard
         type="source"
         position={Position.Right}
         id="source-right"
-        style={{ width: 6, height: 6, background: 'var(--edge-interbot)', border: 'none', opacity: 0.7 }}
+        style={{ width: 6, height: 6, background: 'var(--edge-mention-active)', border: 'none', opacity: 0.7 }}
       />
       <Handle
         type="target"

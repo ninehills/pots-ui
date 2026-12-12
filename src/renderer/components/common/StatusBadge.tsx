@@ -1,6 +1,24 @@
-import { Loader2 } from 'lucide-react';
-import type { BotRuntimeStatus, ChannelPlatform } from '../../types/pots';
-import { getBotStatusMeta, getPlatformMeta } from '../../utils/format';
+import {
+  CheckCircle2,
+  Clock,
+  Loader2,
+  Moon,
+  OctagonX,
+  Square,
+  XCircle,
+} from 'lucide-react';
+import type {
+  BotRuntimeStatus,
+  ChannelPlatform,
+  CostSource,
+  SubagentStatus,
+} from '../../types/pots';
+import {
+  getBotStatusMeta,
+  getCostSourceMeta,
+  getPlatformMeta,
+  getSubagentStatusMeta,
+} from '../../utils/format';
 
 interface StatusDotProps {
   readonly status: BotRuntimeStatus;
@@ -52,6 +70,97 @@ export function StatusPill({ status, compact = false }: StatusPillProps) {
       }}
     >
       <StatusDot status={status} size={compact ? 6 : 7} />
+      {meta.label}
+    </span>
+  );
+}
+
+interface SubagentStatusBadgeProps {
+  readonly status: SubagentStatus;
+  readonly compact?: boolean;
+}
+
+export function SubagentStatusBadge({ status, compact = false }: SubagentStatusBadgeProps) {
+  const meta = getSubagentStatusMeta(status);
+  const iconSize = compact ? 10 : 11;
+
+  let indicator: React.ReactNode;
+  switch (status) {
+    case 'running':
+      indicator = (
+        <span
+          className="animate-pulse-dot shrink-0 rounded-full inline-block"
+          style={{
+            width: compact ? 6 : 7,
+            height: compact ? 6 : 7,
+            backgroundColor: meta.colorVar,
+          }}
+          aria-hidden="true"
+        />
+      );
+      break;
+    case 'waiting':
+      indicator = <Clock size={iconSize} className="shrink-0" aria-hidden="true" />;
+      break;
+    case 'sleeping':
+      indicator = <Moon size={iconSize} className="shrink-0" aria-hidden="true" />;
+      break;
+    case 'completed':
+      indicator = <CheckCircle2 size={iconSize} className="shrink-0" aria-hidden="true" />;
+      break;
+    case 'failed':
+      indicator = <XCircle size={iconSize} className="shrink-0" aria-hidden="true" />;
+      break;
+    case 'aborted':
+      indicator = <OctagonX size={iconSize} className="shrink-0" aria-hidden="true" />;
+      break;
+    case 'stopped':
+      indicator = <Square size={iconSize - 1} className="shrink-0" aria-hidden="true" />;
+      break;
+    default: {
+      const exhaustive: never = status;
+      indicator = exhaustive;
+    }
+  }
+
+  return (
+    <span
+      className={
+        compact
+          ? 'inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none shrink-0'
+          : 'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold leading-none shrink-0'
+      }
+      style={{
+        color: meta.colorVar,
+        backgroundColor: meta.bgVar,
+        border: status === 'completed' ? '1px solid var(--status-working)' : undefined,
+      }}
+      title={`子 Agent 状态：${meta.label} (${status})`}
+    >
+      {indicator}
+      {meta.label}
+    </span>
+  );
+}
+
+interface CostSourceBadgeProps {
+  readonly costSource?: CostSource;
+}
+
+export function CostSourceBadge({ costSource }: CostSourceBadgeProps) {
+  const meta = getCostSourceMeta(costSource);
+  if (!meta) return null;
+
+  return (
+    <span
+      className="font-mono-tech inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium leading-none shrink-0"
+      style={{
+        backgroundColor: meta.bgVar,
+        color: meta.colorVar,
+        border: '1px solid var(--border-subtle)',
+      }}
+      title={meta.detail}
+    >
       {meta.label}
     </span>
   );

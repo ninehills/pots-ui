@@ -39,10 +39,16 @@
   --status-restarting: #0284C7;
   --status-restarting-bg: #F0F9FF;
 
-  --edge-channel: #64748B;
-  --edge-channel-highlight: #2563EB;
-  --edge-interbot: #7C3AED;
+  --edge-channel-active: #0284C7;
+  --edge-channel-active-bg: #E0F2FE;
+  --edge-channel-recent: #2563EB;
+  --edge-channel-dormant: #64748B;
+  --edge-mention-active: #7C3AED;
+  --edge-mention-bg: #F3E8FF;
+  --edge-wake-active: #0D9488;
+  --edge-wake-bg: #CCFBF1;
   --edge-error: #DC2626;
+  --edge-error-bg: #FEF2F2;
 
   --chart-cache-read: #10B981;
   --chart-uncached-input: #3B82F6;
@@ -88,10 +94,16 @@
   --status-restarting: #38BDF8;
   --status-restarting-bg: #0C4A6E;
 
-  --edge-channel: #64748B;
-  --edge-channel-highlight: #60A5FA;
-  --edge-interbot: #A78BFA;
+  --edge-channel-active: #38BDF8;
+  --edge-channel-active-bg: #0C4A6E;
+  --edge-channel-recent: #60A5FA;
+  --edge-channel-dormant: #64748B;
+  --edge-mention-active: #A78BFA;
+  --edge-mention-bg: #2E1065;
+  --edge-wake-active: #2DD4BF;
+  --edge-wake-bg: #115E59;
   --edge-error: #F87171;
+  --edge-error-bg: #450A0A;
 
   --chart-cache-read: #10B981;
   --chart-uncached-input: #60A5FA;
@@ -155,19 +167,28 @@ body,
   }
 }
 
-@keyframes flow-dash {
+@keyframes potsEdgePulse {
+  from {
+    stroke-dashoffset: 96;
+  }
   to {
-    stroke-dashoffset: -24;
+    stroke-dashoffset: 0;
   }
 }
 
 .animate-pulse-dot {
-  animation: pulse-dot 1.8s ease-in-out infinite;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: pulse-dot 1.8s ease-in-out infinite;
+  }
 }
 
-.edge-flow-animated {
-  stroke-dasharray: 6 6;
-  animation: flow-dash 1.8s linear infinite;
+.pots-edge-pulse {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: potsEdgePulse 2.6s linear infinite;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    display: none;
+  }
 }
 
 /* Native <dialog> modal scroll containment prevents wheel chaining to background canvas */

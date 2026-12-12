@@ -12,7 +12,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import { flattenSubagentNodes, matchesConversationEntry } from '../../data/deepSessions';
+import { flattenSubagentNodes, matchesConversationEntry } from '../../utils/subagentTree';
 import { potsAdapter } from '../../services/potsAdapter';
 import type {
   ConversationEntryFilterKind,
@@ -20,14 +20,17 @@ import type {
   SubagentTaskNode,
 } from '../../types/pots';
 import {
+  formatDateTimeFull,
   formatDateTimeShort,
   formatDurationMs,
+  formatEdgeAgeShort,
   formatErrorMessage,
   formatTokensCompact,
   formatUsd,
   getSubagentStatusMeta,
 } from '../../utils/format';
 import { CopyButton } from '../common/CopyButton';
+import { CostSourceBadge, SubagentStatusBadge } from '../common/StatusBadge';
 import { ConversationEntryCard } from './ConversationEntryCard';
 import { TraceWaterfallPanel } from './TraceWaterfallPanel';
 
@@ -316,15 +319,7 @@ export function SubagentSessionPanel({
                 >
                   {activeNode.title}
                 </h3>
-                <span
-                  className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                  style={{
-                    backgroundColor: activeStatusMeta.bgVar,
-                    color: activeStatusMeta.colorVar,
-                  }}
-                >
-                  {activeStatusMeta.label}
-                </span>
+                <SubagentStatusBadge status={activeNode.status} />
                 {activeNode.background && (
                   <span
                     className="font-mono-tech text-[10px] px-1.5 py-0.5 rounded"
@@ -362,11 +357,14 @@ export function SubagentSessionPanel({
               </div>
 
               <div
-                className="font-mono-tech text-[11px] shrink-0"
+                className="inline-flex items-center gap-1.5 font-mono-tech text-[11px] shrink-0"
                 style={{ color: 'var(--text-secondary)' }}
               >
-                {formatTokensCompact(activeNode.tokenUsage.totalTokens)} tok ·{' '}
-                {formatUsd(activeNode.tokenUsage.costUsd)}
+                <span>
+                  {formatTokensCompact(activeNode.tokenUsage.totalTokens)} tok ·{' '}
+                  {formatUsd(activeNode.tokenUsage.costUsd)}
+                </span>
+                <CostSourceBadge costSource={activeNode.tokenUsage.costSource} />
               </div>
             </div>
 
@@ -385,9 +383,23 @@ export function SubagentSessionPanel({
               <span className="ellipsis-line" title={activeNode.model}>
                 model: {activeNode.model} ({activeNode.thinking})
               </span>
-              <span>
+              <span title={`开始时间：${formatDateTimeFull(activeNode.startedAt)}`}>
                 耗时: {formatDurationMs(activeNode.durationMs)} ({formatDateTimeShort(activeNode.startedAt)})
               </span>
+              {(() => {
+                const activityTs =
+                  activeNode.stoppedAt ?? activeNode.endedAt ?? activeNode.lastActivityAt;
+                const activityLabel = activeNode.isActive
+                  ? '最近活动'
+                  : activeNode.stoppedAt !== undefined
+                    ? '停止时间'
+                    : '结束时间';
+                return (
+                  <span title={`${activityLabel}：${formatDateTimeFull(activityTs)}`}>
+                    {activityLabel}: {formatEdgeAgeShort(activityTs)} ({formatDateTimeShort(activityTs)})
+                  </span>
+                );
+              })()}
               <span className="ellipsis-line" title={activeNode.place ?? '-'}>
                 place: {activeNode.place ?? '-'}
               </span>

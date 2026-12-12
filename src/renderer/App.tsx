@@ -9,7 +9,6 @@ import { ConfirmModal } from './components/modals/ConfirmModal';
 import { HostManagerModal } from './components/modals/HostManagerModal';
 import { EmptyClusterGuide } from './components/topology/EmptyClusterGuide';
 import { TopologyCanvas } from './components/topology/TopologyCanvas';
-import { getTraceOwnerBotId } from './data/botDetails';
 import { potsAdapter } from './services/potsAdapter';
 import type {
   AppRuntimeConfig,
@@ -18,7 +17,6 @@ import type {
   BotRuntimeStatus,
   Channel,
   ChannelOverviewBundle,
-  DataSourceMode,
   DetailTabKey,
   Host,
   InterBotMessage,
@@ -111,7 +109,6 @@ export function App() {
   const [fitTrigger, setFitTrigger] = useState(0);
   const [toasts, setToasts] = useState<readonly ToastMessage[]>([]);
 
-  const canSwitchToReal = typeof window !== 'undefined' && Boolean(window.potsApi);
   const refreshInFlightRef = useRef(false);
   const selectedBotIdRef = useRef<string | null>(null);
   selectedBotIdRef.current = selectedBotId;
@@ -203,30 +200,25 @@ export function App() {
 
   useEffect(() => {
     const intervalMs = Math.max(2_000, runtimeConfig?.pollIntervalMs ?? 5_000);
-    const shouldPoll = runtimeConfig?.mode === 'real';
 
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && shouldPoll) {
+      if (document.visibilityState === 'visible') {
         void refreshCluster(true);
       }
     };
 
     document.addEventListener('visibilitychange', onVisibilityChange);
-    const timer = shouldPoll
-      ? window.setInterval(() => {
-          if (document.visibilityState === 'visible') {
-            void refreshCluster(true);
-          }
-        }, intervalMs)
-      : null;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshCluster(true);
+      }
+    }, intervalMs);
 
     return () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      if (timer !== null) {
-        window.clearInterval(timer);
-      }
+      window.clearInterval(timer);
     };
-  }, [refreshCluster, runtimeConfig?.mode, runtimeConfig?.pollIntervalMs]);
+  }, [refreshCluster, runtimeConfig?.pollIntervalMs]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -319,9 +311,8 @@ export function App() {
     [hosts],
   );
 
-  const showEmptyRealGuide =
+  const showEmptyGuide =
     initialLoaded &&
-    runtimeConfig?.mode === 'real' &&
     bots.length === 0 &&
     !hasConfiguredSshHost;
 
@@ -441,32 +432,6 @@ export function App() {
     setFitTrigger((n) => n + 1);
   }, []);
 
-  const handleSwitchDataSourceMode = useCallback(
-    async (mode: DataSourceMode) => {
-      try {
-        await potsAdapter.updateRuntimeConfig({ mode });
-        setSelectedBotId(null);
-        setSelectedChannelId(null);
-        setDetailFullWidth(false);
-        setFilters(INITIAL_FILTERS);
-        setBotDetail(null);
-        setChannelOverview(null);
-        await refreshCluster(false);
-        setFitTrigger((n) => n + 1);
-        pushToast(
-          'info',
-          mode === 'real' ? '已切换至真实集群数据' : '已切换至只读演示模式 (Demo)',
-          mode === 'real'
-            ? '正在按本机 ~/.pots 与已配置 SSH 主机实时扫描'
-            : '当前展示 100% 脱敏的多机模拟数据，不会触碰本机 ~/.pots',
-        );
-      } catch (err: unknown) {
-        pushToast('error', '切换数据源模式失败', formatErrorMessage(err));
-      }
-    },
-    [pushToast, refreshCluster],
-  );
-
   const handleUpdateLocalPotsHomes = useCallback(
     async (homes: readonly string[]) => {
       try {
@@ -531,6 +496,7 @@ export function App() {
       sourceContext?: {
         readonly sourceTab: 'live' | 'messages';
         readonly sourceSubTab?: 'interbot' | 'channel';
+        readonly ownerBotId?: string;
       },
     ) => {
       if (selectedBot) {
@@ -542,19 +508,22 @@ export function App() {
           sourceSubTab: sourceContext?.sourceSubTab,
         });
       }
-      const hasInCurrent = botDetail?.traces.some((t) => t.traceId === traceId) ?? false;
-      if (!hasInCurrent) {
-        const ownerBotId = getTraceOwnerBotId(traceId);
-        if (ownerBotId && bots.some((b) => b.id === ownerBotId) && ownerBotId !== selectedBotId) {
-          setSelectedChannelId(null);
-          setSelectedBotId(ownerBotId);
-          setFitTrigger((n) => n + 1);
-        }
+      const resolvedOwnerBotId =
+        sourceContext?.ownerBotId ??
+        allInterBotMessages.find((msg) => msg.traceId === traceId)?.traceOwnerBotId;
+      if (
+        resolvedOwnerBotId &&
+        bots.some((b) => b.id === resolvedOwnerBotId) &&
+        resolvedOwnerBotId !== selectedBotId
+      ) {
+        setSelectedChannelId(null);
+        setSelectedBotId(resolvedOwnerBotId);
+        setFitTrigger((n) => n + 1);
       }
       setActiveDetailTab('history');
       setTraceFocusIntent({ intentSeq: nextIntentSeq(), traceId });
     },
-    [activeDetailTab, botDetail, bots, nextIntentSeq, selectedBot, selectedBotId],
+    [activeDetailTab, allInterBotMessages, bots, nextIntentSeq, selectedBot, selectedBotId],
   );
 
   const handleInspectSubagent = useCallback(
@@ -761,9 +730,6 @@ export function App() {
     };
   }, [bots, hosts, pendingConfirm]);
 
-  const currentDataSourceMode: DataSourceMode =
-    runtimeConfig?.mode ?? (canSwitchToReal ? 'real' : 'demo');
-
   return (
     <div className="w-full h-full flex flex-col overflow-hidden">
       <TopBar
@@ -771,12 +737,9 @@ export function App() {
         bots={bots}
         viewMode={viewMode}
         theme={theme}
-        dataSourceMode={currentDataSourceMode}
-        canSwitchToReal={canSwitchToReal}
         activeStatusFilter={filters.status}
         onChangeViewMode={setViewMode}
         onSelectStatusFilter={handleToggleTopBarStatus}
-        onSwitchDataSourceMode={(mode) => void handleSwitchDataSourceMode(mode)}
         onOpenHostManager={() => setHostManagerOpen(true)}
         onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
       />
@@ -826,13 +789,12 @@ export function App() {
               />
             </div>
           </div>
-        ) : showEmptyRealGuide ? (
+        ) : showEmptyGuide ? (
           <EmptyClusterGuide
             probedHomes={runtimeConfig?.effectiveLocalHomes ?? []}
             scanning={scanningHostIds.size > 0}
             onRescanLocal={() => void handleScanHost()}
             onOpenHostManager={() => setHostManagerOpen(true)}
-            onEnterDemoMode={() => void handleSwitchDataSourceMode('demo')}
           />
         ) : (
           <div className="flex-1 min-w-0 h-full flex overflow-hidden">
@@ -868,7 +830,6 @@ export function App() {
                 bot={selectedBot}
                 host={selectedBotHost}
                 detail={botDetail}
-                dataSourceMode={currentDataSourceMode}
                 allHosts={hosts}
                 allBots={bots}
                 allInterBotMessages={allInterBotMessages}
@@ -919,11 +880,9 @@ export function App() {
         bots={bots}
         sshCandidates={sshCandidates}
         runtimeConfig={runtimeConfig}
-        canSwitchToReal={canSwitchToReal}
         scanningHostIds={scanningHostIds}
         restartingGatewayHostIds={restartingGatewayHostIds}
         onClose={() => setHostManagerOpen(false)}
-        onSwitchDataSourceMode={handleSwitchDataSourceMode}
         onUpdateLocalPotsHomes={handleUpdateLocalPotsHomes}
         onScanHost={(hostId) => void handleScanHost(hostId)}
         onRequestRestartGateway={(hostId) => setPendingConfirm({ kind: 'restart-gateway', hostId })}

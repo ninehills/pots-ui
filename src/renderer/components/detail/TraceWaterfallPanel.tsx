@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { SpanNode, SpanTrace } from '../../types/pots';
 import {
+  formatDateTimeShort,
   formatDurationMs,
   formatNumber,
   formatPercent,
@@ -9,6 +10,7 @@ import {
   formatUsd,
 } from '../../utils/format';
 import { CopyButton } from '../common/CopyButton';
+import { CostSourceBadge } from '../common/StatusBadge';
 
 const SPAN_CATEGORY_COLORS: Readonly<Record<SpanNode['category'], string>> = {
   'gateway-wake': '#2563EB',
@@ -34,6 +36,7 @@ export function pickDefaultSpanId(trace: SpanTrace | undefined): string | null {
 
 interface TraceWaterfallPanelProps {
   readonly traces: readonly SpanTrace[];
+  readonly focusedTrace?: SpanTrace;
   readonly selectedTraceId?: string;
   readonly onSelectTraceId?: (traceId: string) => void;
   readonly emptyText?: string;
@@ -41,16 +44,25 @@ interface TraceWaterfallPanelProps {
 
 export function TraceWaterfallPanel({
   traces,
+  focusedTrace,
   selectedTraceId: controlledTraceId,
   onSelectTraceId,
   emptyText = '当前暂无 gw_spans 追踪记录。',
 }: TraceWaterfallPanelProps) {
-  const [internalTraceId, setInternalTraceId] = useState<string>(traces[0]?.traceId ?? '');
+  const displayTraces = useMemo(() => {
+    if (!focusedTrace) return traces;
+    if (traces.some((t) => t.traceId === focusedTrace.traceId)) {
+      return traces;
+    }
+    return [focusedTrace, ...traces];
+  }, [traces, focusedTrace]);
+
+  const [internalTraceId, setInternalTraceId] = useState<string>(displayTraces[0]?.traceId ?? '');
   const resolvedTraceId = controlledTraceId ?? internalTraceId;
 
   const activeTrace = useMemo(
-    () => traces.find((t) => t.traceId === resolvedTraceId) ?? traces[0],
-    [traces, resolvedTraceId],
+    () => displayTraces.find((t) => t.traceId === resolvedTraceId) ?? displayTraces[0],
+    [displayTraces, resolvedTraceId],
   );
 
   const [selectedSpanId, setSelectedSpanId] = useState<string | null>(() =>
@@ -100,7 +112,7 @@ export function TraceWaterfallPanel({
     [activeTrace, selectedSpanId],
   );
 
-  if (traces.length === 0 || !activeTrace) {
+  if (displayTraces.length === 0 || !activeTrace) {
     return (
       <div
         className="rounded-lg p-5 text-xs text-center"
@@ -128,15 +140,15 @@ export function TraceWaterfallPanel({
 
   return (
     <div className="space-y-3">
-      <div className="flex flex-wrap gap-2">
-        {traces.map((trace) => {
+      <div className="grid grid-cols-1 @lg:grid-cols-2 gap-2">
+        {displayTraces.map((trace) => {
           const active = trace.traceId === activeTrace.traceId;
           return (
             <button
               key={trace.traceId}
               type="button"
               onClick={() => handlePickTrace(trace)}
-              className="rounded-lg px-3 py-2 text-left text-xs cursor-pointer transition-colors"
+              className="rounded-lg px-3 py-2 text-left text-xs cursor-pointer transition-colors min-w-0"
               style={{
                 backgroundColor: active ? 'var(--accent-subtle)' : 'var(--bg-surface)',
                 border: active
@@ -146,35 +158,50 @@ export function TraceWaterfallPanel({
                     : '1px solid var(--border-subtle)',
               }}
             >
-              <div className="flex items-center gap-1.5 font-mono-tech">
-                <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+              <div className="flex items-center justify-between gap-1.5 font-mono-tech min-w-0">
+                <span
+                  className="font-semibold ellipsis-line min-w-0"
+                  style={{ color: 'var(--text-primary)' }}
+                  title={trace.traceId}
+                >
                   {trace.traceId}
                 </span>
-                <span
-                  className="px-1.5 py-0.5 rounded text-[10px]"
-                  style={{
-                    backgroundColor: 'var(--bg-surface-subtle)',
-                    color: 'var(--text-secondary)',
-                  }}
-                >
-                  {trace.wakeReason}
-                </span>
-                {trace.hasError && (
+                <div className="flex items-center gap-1 shrink-0">
                   <span
-                    className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                    className="px-1.5 py-0.5 rounded text-[10px]"
                     style={{
-                      backgroundColor: 'var(--status-error-bg)',
-                      color: 'var(--status-error)',
+                      backgroundColor: 'var(--bg-surface-subtle)',
+                      color: 'var(--text-secondary)',
                     }}
                   >
-                    ERROR
+                    {trace.wakeReason}
                   </span>
-                )}
+                  {trace.hasError && (
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                      style={{
+                        backgroundColor: 'var(--status-error-bg)',
+                        color: 'var(--status-error)',
+                      }}
+                    >
+                      ERROR
+                    </span>
+                  )}
+                </div>
               </div>
-              <div className="mt-1 font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                {formatTimeHms(trace.startAt)} · {formatDurationMs(trace.endAt - trace.startAt)} ·{' '}
-                {formatTokensCompact(trace.totalTokens)} tok · cache{' '}
-                {formatPercent(trace.cacheHitRatio, 0)} · {formatUsd(trace.totalCostUsd)}
+              <div
+                className="mt-1 flex items-center justify-between gap-1.5 flex-wrap font-mono-tech text-[10px]"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <span>
+                  {formatDateTimeShort(trace.startAt)} · {formatDurationMs(trace.endAt - trace.startAt)} ·{' '}
+                  {formatTokensCompact(trace.totalTokens)} tok · cache{' '}
+                  {formatPercent(trace.cacheHitRatio, 0)}
+                </span>
+                <span className="inline-flex items-center gap-1 shrink-0" style={{ color: 'var(--text-secondary)' }}>
+                  <span>{formatUsd(trace.totalCostUsd)}</span>
+                  <CostSourceBadge costSource={trace.costSource} />
+                </span>
               </div>
             </button>
           );
@@ -333,9 +360,15 @@ export function TraceWaterfallPanel({
           >
             {formattedAttrs}
           </pre>
-          <div className="text-[11px] font-mono-tech" style={{ color: 'var(--text-muted)' }}>
-            起止时间：{formatTimeHms(selectedSpan.startAt)} ~ {formatTimeHms(selectedSpan.endAt)} ·
-            累计样本 {formatNumber(activeTrace.totalTokens)} tokens
+          <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] font-mono-tech" style={{ color: 'var(--text-muted)' }}>
+            <span>
+              起止时间：{formatTimeHms(selectedSpan.startAt)} ~ {formatTimeHms(selectedSpan.endAt)} ·
+              累计样本 {formatNumber(activeTrace.totalTokens)} tokens
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span>等效费用 {formatUsd(activeTrace.totalCostUsd)}</span>
+              <CostSourceBadge costSource={activeTrace.costSource} />
+            </span>
           </div>
         </div>
       )}

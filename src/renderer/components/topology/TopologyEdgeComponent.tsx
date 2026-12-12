@@ -7,8 +7,9 @@ import {
   type Edge,
   type EdgeProps,
 } from '@xyflow/react';
-import type { ThemeMode, TopologyEdge } from '../../types/pots';
-import { getPlatformMeta } from '../../utils/format';
+import type { EdgeRecencyTier, ThemeMode, TopologyEdge } from '../../types/pots';
+import type { EdgeBadgePlacement } from '../../utils/edgeBadgeLayout';
+import { formatEdgeAgeShort, formatTimeHms, getPlatformMeta } from '../../utils/format';
 
 export interface ChannelCorridorRoute {
   readonly trunkX: number;
@@ -23,6 +24,9 @@ export interface ChannelCorridorRoute {
 export interface TopologyFlowEdgeData extends Record<string, unknown> {
   readonly topologyEdge: TopologyEdge;
   readonly theme: ThemeMode;
+  readonly nowMs: number;
+  readonly sourceLabel: string;
+  readonly targetLabel: string;
   readonly isFocusMode: boolean;
   readonly highlighted: boolean;
   readonly previewHighlighted: boolean;
@@ -31,15 +35,12 @@ export interface TopologyFlowEdgeData extends Record<string, unknown> {
   readonly stepOffset: number;
   readonly stepPosition: number;
   readonly channelCorridor?: ChannelCorridorRoute;
+  readonly badgePlacement?: EdgeBadgePlacement;
+  readonly onHoverEdge?: (edgeId: string | null) => void;
+  readonly onSelectEdge?: (edge: TopologyEdge) => void;
 }
 
 export type TopologyFlowEdge = Edge<TopologyFlowEdgeData, 'topologyEdge'>;
-
-function getChannelStrokeWidth(messages24h: number): number {
-  if (messages24h >= 120) return 2.2;
-  if (messages24h >= 40) return 1.6;
-  return 1.1;
-}
 
 function getInterBotModeLabel(mode: TopologyEdge['interactionMode']): string {
   switch (mode) {
@@ -50,12 +51,102 @@ function getInterBotModeLabel(mode: TopologyEdge['interactionMode']): string {
     case 'shared-channel-mention':
       return '@mention';
     case 'external-message':
-      return 'external';
+      return '外部频道';
     default: {
       const exhaustive: never = mode;
       return exhaustive;
     }
   }
+}
+
+function getRecencyDashArray(tier: EdgeRecencyTier): string | undefined {
+  switch (tier) {
+    case 'active':
+    case 'recent':
+      return undefined;
+    case 'dormant':
+      return '5 4';
+    case 'idle':
+      return '2 6';
+    default: {
+      const exhaustive: never = tier;
+      return exhaustive;
+    }
+  }
+}
+
+function getRecencyStrokeWidth(tier: EdgeRecencyTier, emphasized: boolean): number {
+  switch (tier) {
+    case 'active':
+      return emphasized ? 2.8 : 2.1;
+    case 'recent':
+      return emphasized ? 2.3 : 1.5;
+    case 'dormant':
+      return emphasized ? 1.9 : 1.15;
+    case 'idle':
+      return emphasized ? 1.6 : 0.95;
+    default: {
+      const exhaustive: never = tier;
+      return exhaustive;
+    }
+  }
+}
+
+function getRecencyBaseOpacity(tier: EdgeRecencyTier, theme: ThemeMode): number {
+  const isDark = theme === 'dark';
+  switch (tier) {
+    case 'active':
+      return isDark ? 0.92 : 0.9;
+    case 'recent':
+      return isDark ? 0.66 : 0.62;
+    case 'dormant':
+      return isDark ? 0.34 : 0.3;
+    case 'idle':
+      return isDark ? 0.18 : 0.15;
+    default: {
+      const exhaustive: never = tier;
+      return exhaustive;
+    }
+  }
+}
+
+function getPathwayColors(
+  edge: TopologyEdge,
+): { readonly stroke: string; readonly bg: string } {
+  if (edge.hasError) {
+    return {
+      stroke: 'var(--edge-error)',
+      bg: 'var(--edge-error-bg)',
+    };
+  }
+  if (edge.kind === 'bot-to-bot') {
+    if (edge.interactionMode === 'pots-wake' || edge.interactionMode === 'pots-chat-relay') {
+      return {
+        stroke: 'var(--edge-wake-active)',
+        bg: 'var(--edge-wake-bg)',
+      };
+    }
+    return {
+      stroke: 'var(--edge-mention-active)',
+      bg: 'var(--edge-mention-bg)',
+    };
+  }
+  if (edge.recencyTier === 'active') {
+    return {
+      stroke: 'var(--edge-channel-active)',
+      bg: 'var(--edge-channel-active-bg)',
+    };
+  }
+  if (edge.recencyTier === 'recent') {
+    return {
+      stroke: 'var(--edge-channel-recent)',
+      bg: 'var(--bg-surface)',
+    };
+  }
+  return {
+    stroke: 'var(--edge-channel-dormant)',
+    bg: 'var(--bg-surface-subtle)',
+  };
 }
 
 export function buildChannelCorridorPoints(
@@ -203,7 +294,9 @@ export const TopologyEdgeComponent = memo(function TopologyEdgeComponent({
 }: EdgeProps<TopologyFlowEdge>) {
   const edge = data?.topologyEdge;
   const theme = data?.theme ?? 'light';
-  const isFocusMode = data?.isFocusMode ?? false;
+  const nowMs = data?.nowMs ?? Date.now();
+  const sourceLabel = data?.sourceLabel ?? edge?.sourceId ?? '';
+  const targetLabel = data?.targetLabel ?? edge?.targetId ?? '';
   const highlighted = data?.highlighted ?? false;
   const previewHighlighted = data?.previewHighlighted ?? false;
   const hovered = data?.hovered ?? false;
@@ -211,8 +304,16 @@ export const TopologyEdgeComponent = memo(function TopologyEdgeComponent({
   const stepOffset = data?.stepOffset ?? 16;
   const stepPosition = data?.stepPosition ?? 0.5;
   const channelCorridor = data?.channelCorridor;
+  const badgePlacement = data?.badgePlacement;
+  const onHoverEdge = data?.onHoverEdge;
+  const onSelectEdge = data?.onSelectEdge;
 
-  const isInterBot = edge?.kind === 'bot-to-bot';
+  if (!edge) return null;
+
+  const isInterBot = edge.kind === 'bot-to-bot';
+  const recencyTier = edge.recencyTier;
+  const hasError = Boolean(edge.hasError);
+  const emphasized = highlighted || previewHighlighted || hovered;
 
   const [edgePath, midX, midY] = isInterBot
     ? getSmoothStepPath({
@@ -239,57 +340,73 @@ export const TopologyEdgeComponent = memo(function TopologyEdgeComponent({
           targetPosition,
         });
 
-  const hasError = edge?.hasError ?? false;
-  const activeNow = edge?.activeNow ?? false;
-  const emphasized = highlighted || previewHighlighted || hovered;
-
-  const strokeColor = hasError
-    ? 'var(--edge-error)'
-    : isInterBot
-      ? 'var(--edge-interbot)'
-      : emphasized
-        ? 'var(--edge-channel-highlight)'
-        : 'var(--edge-channel)';
-
-  const baseStrokeWidth = hasError
-    ? 2.0
-    : isInterBot
-      ? highlighted || previewHighlighted
-        ? 2.0
-        : 1.4
-      : previewHighlighted
-        ? Math.max(1.8, getChannelStrokeWidth(edge?.messages24h ?? 0))
-        : getChannelStrokeWidth(edge?.messages24h ?? 0);
-
-  const strokeWidth = hovered ? baseStrokeWidth + 0.6 : baseStrokeWidth;
+  const pathwayColors = getPathwayColors(edge);
+  const strokeDasharray = getRecencyDashArray(recencyTier);
+  const strokeWidth = getRecencyStrokeWidth(recencyTier, emphasized);
 
   let opacity: number;
   if (hovered) {
     opacity = 1.0;
-  } else if (isFocusMode) {
-    opacity = highlighted ? 0.95 : 0.08;
-  } else if (previewHighlighted) {
-    opacity = 0.92;
+  } else if (dimmed) {
+    opacity = 0.08;
+  } else if (highlighted || previewHighlighted) {
+    opacity = recencyTier === 'idle' ? 0.55 : recencyTier === 'dormant' ? 0.72 : 0.96;
   } else if (hasError) {
-    opacity = 0.88;
-  } else if (isInterBot) {
-    opacity = theme === 'dark' ? 0.38 : 0.34;
+    opacity = 0.92;
   } else {
-    opacity = theme === 'dark' ? 0.28 : 0.24;
+    opacity = getRecencyBaseOpacity(recencyTier, theme);
   }
 
-  const shouldAnimate = (highlighted || previewHighlighted || hovered) && activeNow && !hasError && !dimmed;
+  const showPulseLayer = recencyTier === 'active' && !dimmed;
 
-  let hoverLabelText = '';
-  if (hovered && edge) {
-    if (isInterBot) {
-      hoverLabelText = `${edge.sourceId} → ${edge.targetId} · ${getInterBotModeLabel(edge.interactionMode)} · ${edge.messages24h} 次`;
-    } else {
-      const platformLabel = edge.channelPlatform ? getPlatformMeta(edge.channelPlatform).label : 'Channel';
-      const placePart = edge.placeName ? `${platformLabel} ${edge.placeName}` : platformLabel;
-      hoverLabelText = `${placePart} · ${edge.messages24h} msg · ${edge.wakes24h} 唤醒`;
+  const showPermanentBadge = Boolean(badgePlacement?.visible && !hovered && !dimmed);
+
+  const badgeStyle: React.CSSProperties = (() => {
+    if (hasError || recencyTier === 'active') {
+      return {
+        backgroundColor: pathwayColors.bg,
+        border: `1px solid ${pathwayColors.stroke}`,
+        color: pathwayColors.stroke,
+        boxShadow: 'var(--shadow-sm)',
+      };
     }
-  }
+    if (recencyTier === 'recent') {
+      return {
+        backgroundColor: 'var(--bg-surface)',
+        border: '1px solid var(--border-default)',
+        color: 'var(--text-secondary)',
+      };
+    }
+    if (recencyTier === 'dormant') {
+      return {
+        backgroundColor: 'var(--bg-surface-subtle)',
+        border: '1px solid var(--border-subtle)',
+        color: 'var(--text-muted)',
+        opacity: emphasized ? 0.95 : 0.85,
+      };
+    }
+    return {
+      backgroundColor: 'var(--bg-surface-subtle)',
+      border: '1px dashed var(--border-default)',
+      color: 'var(--text-muted)',
+    };
+  })();
+
+  const hoverAnchorX = badgePlacement ? badgePlacement.x : midX;
+  const hoverAnchorY = badgePlacement ? badgePlacement.y : midY;
+
+  const pathwayLabel = isInterBot
+    ? getInterBotModeLabel(edge.interactionMode)
+    : edge.placeName
+      ? `${edge.channelPlatform ? `${getPlatformMeta(edge.channelPlatform).label} ` : ''}${edge.placeName}`
+      : edge.channelPlatform
+        ? getPlatformMeta(edge.channelPlatform).label
+        : 'Channel';
+
+  const lastMessageTimeText =
+    edge.lastMessageAt !== null && edge.lastMessageAt > 0
+      ? `${formatEdgeAgeShort(edge.lastMessageAt, nowMs)} · ${formatTimeHms(edge.lastMessageAt)}`
+      : '暂无消息记录';
 
   return (
     <>
@@ -298,31 +415,96 @@ export const TopologyEdgeComponent = memo(function TopologyEdgeComponent({
         path={edgePath}
         markerEnd={markerEnd}
         interactionWidth={16}
-        className={shouldAnimate ? 'edge-flow-animated' : undefined}
         style={{
-          stroke: strokeColor,
+          stroke: pathwayColors.stroke,
           strokeWidth,
-          strokeDasharray: hasError ? '5 4' : isInterBot ? '6 4' : undefined,
+          strokeDasharray,
           opacity,
           transition: 'opacity 150ms ease, stroke 150ms ease, stroke-width 150ms ease',
         }}
       />
-      {hovered && edge && (
+
+      {showPulseLayer && (
+        <path
+          d={edgePath}
+          fill="none"
+          stroke={pathwayColors.stroke}
+          strokeWidth={strokeWidth + 0.8}
+          strokeLinecap="round"
+          strokeDasharray="10 86"
+          pointerEvents="none"
+          opacity={hovered ? 1 : 0.92}
+          className="pots-edge-pulse"
+        />
+      )}
+
+      {showPermanentBadge && badgePlacement && (
         <EdgeLabelRenderer>
-          <div
+          <button
+            type="button"
+            data-edge-badge={id}
+            data-recency={recencyTier}
+            onMouseEnter={() => onHoverEdge?.(id)}
+            onMouseLeave={() => onHoverEdge?.(null)}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectEdge?.(edge);
+            }}
             style={{
               position: 'absolute',
-              transform: `translate(-50%, -50%) translate(${midX}px, ${midY - 14}px)`,
-              pointerEvents: 'none',
-              zIndex: 40,
-              backgroundColor: 'var(--bg-surface-elevated)',
-              border: `1px solid ${hasError ? 'var(--edge-error)' : isInterBot ? 'var(--edge-interbot)' : 'var(--accent-primary)'}`,
-              color: hasError ? 'var(--edge-error)' : 'var(--text-primary)',
-              boxShadow: 'var(--shadow-md)',
+              transform: `translate(-50%, -50%) translate(${badgePlacement.x}px, ${badgePlacement.y}px)`,
+              pointerEvents: 'auto',
+              zIndex: emphasized ? 35 : recencyTier === 'active' ? 22 : recencyTier === 'recent' ? 16 : 12,
+              height: badgePlacement.height,
+              ...badgeStyle,
             }}
-            className="font-mono-tech rounded-full px-2.5 py-1 text-[10px] font-medium leading-none whitespace-nowrap"
+            className="font-mono-tech inline-flex items-center justify-center rounded-full px-1.5 text-[10px] font-medium leading-none whitespace-nowrap cursor-pointer select-none transition-transform hover:scale-105"
           >
-            {hoverLabelText}
+            {badgePlacement.label}
+          </button>
+        </EdgeLabelRenderer>
+      )}
+
+      {hovered && (
+        <EdgeLabelRenderer>
+          <div
+            data-edge-tooltip={id}
+            style={{
+              position: 'absolute',
+              transform: `translate(-50%, -100%) translate(${hoverAnchorX}px, ${hoverAnchorY - 12}px)`,
+              pointerEvents: 'none',
+              zIndex: 60,
+              backgroundColor: 'var(--bg-surface-elevated)',
+              border: `1px solid ${pathwayColors.stroke}`,
+              color: 'var(--text-primary)',
+              boxShadow: 'var(--shadow-lg)',
+            }}
+            className="rounded-lg px-2.5 py-2 text-[11px] whitespace-nowrap space-y-1"
+          >
+            <div className="flex items-center gap-1.5 font-mono-tech font-semibold">
+              <span>{sourceLabel}</span>
+              <span style={{ color: pathwayColors.stroke }}>→</span>
+              <span>{targetLabel}</span>
+              <span
+                className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                style={{
+                  backgroundColor: pathwayColors.bg,
+                  color: pathwayColors.stroke,
+                }}
+              >
+                {hasError ? `! ${pathwayLabel}` : pathwayLabel}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 font-mono-tech text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+              <span>{lastMessageTimeText}</span>
+              <span>·</span>
+              <span>
+                24h: {edge.messageCount24h} msg
+                {!isInterBot ? ` / ${edge.wakes24h} 唤醒` : ''}
+              </span>
+              <span>·</span>
+              <span>累计 {edge.totalMessageCount}</span>
+            </div>
           </div>
         </EdgeLabelRenderer>
       )}

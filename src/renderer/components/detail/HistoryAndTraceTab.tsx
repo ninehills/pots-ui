@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   BookOpen,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Cpu,
   Layers,
@@ -12,7 +13,6 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import { countSubagentNodes } from '../../data/deepSessions';
 import { potsAdapter } from '../../services/potsAdapter';
 import type {
   ConversationEntryDetail,
@@ -24,7 +24,9 @@ import type {
   SubagentTaskNode,
   SubmissionQueueItem,
   TraceFocusIntent,
+  TracePageResult,
   TraceReturnContext,
+  TraceSummary,
 } from '../../types/pots';
 import {
   formatDateTimeShort,
@@ -34,7 +36,9 @@ import {
   formatUsd,
   getSubmissionUiStatusMeta,
 } from '../../utils/format';
+import { countSubagentNodes } from '../../utils/subagentTree';
 import { CopyButton } from '../common/CopyButton';
+import { CostSourceBadge } from '../common/StatusBadge';
 import { ConversationEntryCard } from './ConversationEntryCard';
 import { SubagentSessionPanel } from './SubagentSessionPanel';
 import { TraceWaterfallPanel } from './TraceWaterfallPanel';
@@ -43,6 +47,7 @@ interface HistoryAndTraceTabProps {
   readonly botId: string;
   readonly history: ConversationHistory;
   readonly traces: readonly SpanTrace[];
+  readonly traceSummary: TraceSummary;
   readonly subagentTree: readonly SubagentTaskNode[];
   readonly submissions: readonly SubmissionQueueItem[];
   readonly traceFocusIntent: TraceFocusIntent | null;
@@ -68,6 +73,8 @@ const FILTER_OPTIONS: readonly {
 ];
 
 const SEARCH_DEBOUNCE_MS = 180;
+const TRACE_SEARCH_DEBOUNCE_MS = 300;
+const TRACE_PAGE_SIZE = 20;
 
 type FilterCountMap = Record<ConversationEntryFilterKind, number>;
 
@@ -96,10 +103,52 @@ function computeEntryCategoryCounts(entries: readonly ConversationEntryDetail[])
   return counts;
 }
 
+function buildInitialTracePageResult(
+  botId: string,
+  traces: readonly SpanTrace[],
+  traceSummary: TraceSummary,
+): TracePageResult {
+  const total = Math.max(traceSummary.totalTraces, traces.length);
+  return {
+    botId,
+    items: traces,
+    total,
+    errorTotal: traceSummary.errorTraces,
+    page: 1,
+    pageSize: TRACE_PAGE_SIZE,
+    totalPages: Math.max(1, Math.ceil(total / TRACE_PAGE_SIZE)),
+    availableReasons: traceSummary.availableReasons,
+  };
+}
+
+function buildPaginationWindow(
+  currentPage: number,
+  totalPages: number,
+): readonly (number | 'ellipsis')[] {
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, idx) => idx + 1);
+  }
+  const pages: (number | 'ellipsis')[] = [1];
+  const left = Math.max(2, currentPage - 1);
+  const right = Math.min(totalPages - 1, currentPage + 1);
+  if (left > 2) {
+    pages.push('ellipsis');
+  }
+  for (let p = left; p <= right; p += 1) {
+    pages.push(p);
+  }
+  if (right < totalPages - 1) {
+    pages.push('ellipsis');
+  }
+  pages.push(totalPages);
+  return pages;
+}
+
 export function HistoryAndTraceTab({
   botId,
   history,
   traces,
+  traceSummary,
   subagentTree,
   submissions,
   traceFocusIntent,
@@ -155,11 +204,27 @@ export function HistoryAndTraceTab({
     subagentFocusIntent?.childId ?? null,
   );
 
+  const [tracePage, setTracePage] = useState<number>(1);
+  const [traceReasonFilter, setTraceReasonFilter] = useState<string>('all');
+  const [traceOnlyErrors, setTraceOnlyErrors] = useState<boolean>(false);
+  const [traceSearchInput, setTraceSearchInput] = useState<string>('');
+  const [debouncedTraceSearch, setDebouncedTraceSearch] = useState<string>('');
+  const [tracePageResult, setTracePageResult] = useState<TracePageResult>(() =>
+    buildInitialTracePageResult(botId, traces, traceSummary),
+  );
+  const [traceLoading, setTraceLoading] = useState<boolean>(false);
+  const [traceError, setTraceError] = useState<string | null>(null);
   const [selectedTraceId, setSelectedTraceId] = useState<string>(
-    (traceFocusIntent ? traces.find((t) => t.traceId === traceFocusIntent.traceId)?.traceId : undefined) ??
+    (traceFocusIntent
+      ? traces.find((t) => t.traceId === traceFocusIntent.traceId)?.traceId
+      : undefined) ??
       traces[0]?.traceId ??
       '',
   );
+
+  const traceReqSeqRef = useRef(0);
+  const skipNextTraceQueryKeyRef = useRef<string | null>(null);
+  const consumedTraceIntentSeqRef = useRef<number | null>(null);
 
   const totalSubagents = useMemo(() => countSubagentNodes(subagentTree), [subagentTree]);
 
@@ -177,7 +242,43 @@ export function HistoryAndTraceTab({
     setBaselineCountsByPage({});
     setPageError(null);
     initializedPageKeyRef.current = null;
-  }, [botConversationKey, history.pages]);
+
+    setTracePage(1);
+    setTraceReasonFilter('all');
+    setTraceOnlyErrors(false);
+    setTraceSearchInput('');
+    setDebouncedTraceSearch('');
+    setTraceError(null);
+    setTracePageResult(buildInitialTracePageResult(botId, traces, traceSummary));
+    setSelectedTraceId(traces[0]?.traceId ?? '');
+    skipNextTraceQueryKeyRef.current = null;
+  }, [botConversationKey, botId, history.pages, traceSummary, traces]);
+
+  useEffect(() => {
+    if (
+      tracePage === 1 &&
+      traceReasonFilter === 'all' &&
+      !traceOnlyErrors &&
+      debouncedTraceSearch === '' &&
+      !traceFocusIntent
+    ) {
+      setTracePageResult((prev) => {
+        if (prev.botId !== botId || prev.page === 1) {
+          return buildInitialTracePageResult(botId, traces, traceSummary);
+        }
+        return prev;
+      });
+    }
+  }, [
+    botId,
+    debouncedTraceSearch,
+    traceFocusIntent,
+    traceOnlyErrors,
+    tracePage,
+    traceReasonFilter,
+    traceSummary,
+    traces,
+  ]);
 
   useEffect(() => {
     const trimmed = searchQuery.trim();
@@ -192,6 +293,20 @@ export function HistoryAndTraceTab({
       window.clearTimeout(timer);
     };
   }, [searchQuery]);
+
+  useEffect(() => {
+    const trimmed = traceSearchInput.trim();
+    if (trimmed === '') {
+      setDebouncedTraceSearch('');
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedTraceSearch(trimmed);
+    }, TRACE_SEARCH_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [traceSearchInput]);
 
   useEffect(() => {
     let cancelled = false;
@@ -236,14 +351,109 @@ export function HistoryAndTraceTab({
   }, [botId, history.rootConversationId, selectedPageIdx, filterKind, debouncedSearchQuery]);
 
   useEffect(() => {
-    if (!traceFocusIntent || traces.length === 0) return;
-    const target = traces.find((t) => t.traceId === traceFocusIntent.traceId) ?? traces[0];
-    if (target) {
-      setSubMode('trace');
-      setSelectedTraceId(target.traceId);
+    if (!traceFocusIntent) return;
+    if (consumedTraceIntentSeqRef.current === traceFocusIntent.intentSeq) return;
+    consumedTraceIntentSeqRef.current = traceFocusIntent.intentSeq;
+
+    const reqSeq = traceReqSeqRef.current + 1;
+    traceReqSeqRef.current = reqSeq;
+
+    setSubMode('trace');
+    setTraceReasonFilter('all');
+    setTraceOnlyErrors(false);
+    setTraceSearchInput('');
+    setDebouncedTraceSearch('');
+    setTraceLoading(true);
+    setTraceError(null);
+
+    void potsAdapter
+      .getBotTracePage(botId, {
+        pageSize: TRACE_PAGE_SIZE,
+        focusTraceId: traceFocusIntent.traceId,
+      })
+      .then((res) => {
+        if (traceReqSeqRef.current !== reqSeq) return;
+        skipNextTraceQueryKeyRef.current = `${botId}:${res.page}:all:all:`;
+        setTracePageResult(res);
+        setTracePage(res.page);
+        const focusedId =
+          res.focusedTrace?.traceId ??
+          res.items.find((t) => t.traceId === traceFocusIntent.traceId)?.traceId ??
+          res.items[0]?.traceId ??
+          '';
+        setSelectedTraceId(focusedId);
+        onConsumeTraceFocusIntent(traceFocusIntent.intentSeq);
+      })
+      .catch((err: unknown) => {
+        if (traceReqSeqRef.current !== reqSeq) return;
+        setTraceError(formatErrorMessage(err));
+        onConsumeTraceFocusIntent(traceFocusIntent.intentSeq);
+      })
+      .finally(() => {
+        if (traceReqSeqRef.current === reqSeq) {
+          setTraceLoading(false);
+        }
+      });
+  }, [botId, onConsumeTraceFocusIntent, traceFocusIntent]);
+
+  useEffect(() => {
+    if (subMode !== 'trace') return;
+    if (traceFocusIntent && consumedTraceIntentSeqRef.current !== traceFocusIntent.intentSeq) {
+      return;
     }
-    onConsumeTraceFocusIntent(traceFocusIntent.intentSeq);
-  }, [traceFocusIntent, traces, onConsumeTraceFocusIntent]);
+
+    const statusParam: 'all' | 'error' = traceOnlyErrors ? 'error' : 'all';
+    const queryKey = `${botId}:${tracePage}:${traceReasonFilter}:${statusParam}:${debouncedTraceSearch}`;
+    if (skipNextTraceQueryKeyRef.current === queryKey) {
+      skipNextTraceQueryKeyRef.current = null;
+      return;
+    }
+
+    const reqSeq = traceReqSeqRef.current + 1;
+    traceReqSeqRef.current = reqSeq;
+    setTraceLoading(true);
+    setTraceError(null);
+
+    void potsAdapter
+      .getBotTracePage(botId, {
+        page: tracePage,
+        pageSize: TRACE_PAGE_SIZE,
+        reason: traceReasonFilter === 'all' ? undefined : traceReasonFilter,
+        status: statusParam,
+        searchQuery: debouncedTraceSearch || undefined,
+      })
+      .then((res) => {
+        if (traceReqSeqRef.current !== reqSeq) return;
+        setTracePageResult(res);
+        if (res.page !== tracePage) {
+          skipNextTraceQueryKeyRef.current = `${botId}:${res.page}:${traceReasonFilter}:${statusParam}:${debouncedTraceSearch}`;
+          setTracePage(res.page);
+        }
+        setSelectedTraceId((prev) => {
+          if (prev && res.items.some((t) => t.traceId === prev)) {
+            return prev;
+          }
+          return res.items[0]?.traceId ?? '';
+        });
+      })
+      .catch((err: unknown) => {
+        if (traceReqSeqRef.current !== reqSeq) return;
+        setTraceError(formatErrorMessage(err));
+      })
+      .finally(() => {
+        if (traceReqSeqRef.current === reqSeq) {
+          setTraceLoading(false);
+        }
+      });
+  }, [
+    botId,
+    debouncedTraceSearch,
+    subMode,
+    traceFocusIntent,
+    traceOnlyErrors,
+    tracePage,
+    traceReasonFilter,
+  ]);
 
   useEffect(() => {
     if (!subagentFocusIntent) return;
@@ -251,13 +461,6 @@ export function HistoryAndTraceTab({
     setSelectedSubagentId(subagentFocusIntent.childId);
     onConsumeSubagentFocusIntent(subagentFocusIntent.intentSeq);
   }, [subagentFocusIntent, onConsumeSubagentFocusIntent]);
-
-  useEffect(() => {
-    if (traces.length === 0) return;
-    if (!traces.some((t) => t.traceId === selectedTraceId)) {
-      setSelectedTraceId(traces[0].traceId);
-    }
-  }, [traces, selectedTraceId]);
 
   const sortedPages = useMemo(
     () => (pageDetail ? [...pageDetail.pages].sort((a, b) => b.pageIndex - a.pageIndex) : []),
@@ -354,6 +557,23 @@ export function HistoryAndTraceTab({
     ? pageDetail?.currentNotesMd || activePageMeta.handoffNotesMd || ''
     : activePageMeta?.handoffNotesMd || '';
 
+  const effectiveTotalTraces = Math.max(traceSummary.totalTraces, tracePageResult.availableReasons.reduce((sum, r) => sum + r.count, 0));
+  const effectiveAvailableReasons =
+    tracePageResult.availableReasons.length > 0
+      ? tracePageResult.availableReasons
+      : traceSummary.availableReasons;
+  const effectiveErrorTraces = Math.max(traceSummary.errorTraces, tracePageResult.errorTotal);
+  const traceRangeStart =
+    tracePageResult.total === 0 ? 0 : (tracePageResult.page - 1) * tracePageResult.pageSize + 1;
+  const traceRangeEnd = Math.min(
+    tracePageResult.total,
+    traceRangeStart + tracePageResult.items.length - 1,
+  );
+  const paginationButtons = buildPaginationWindow(
+    tracePageResult.page,
+    tracePageResult.totalPages,
+  );
+
   return (
     <div className="space-y-4">
       {traceReturnContext && subMode === 'trace' && (
@@ -429,7 +649,7 @@ export function HistoryAndTraceTab({
             }}
           >
             <Activity size={13} />
-            7 日 gw_spans 追踪 ({traces.length})
+            7 日 gw_spans 追踪 ({effectiveTotalTraces})
           </button>
         </div>
 
@@ -501,7 +721,7 @@ export function HistoryAndTraceTab({
                         style={{ color: 'var(--text-muted)' }}
                       >
                         {formatDateTimeShort(page.startedAt)} · {page.entryCount} 条 ·{' '}
-                        {formatTokensCompact(pageTokens)} tok · notes {page.notesChars} 字
+                        {formatTokensCompact(pageTokens)} tok · {formatUsd(page.totalCostUsd)}
                       </div>
                     </button>
                   );
@@ -532,10 +752,13 @@ export function HistoryAndTraceTab({
                     Turn Page 交接说明（notes.md）与提交队列（pi_submissions ·{' '}
                     {pageSubmissions.length}）
                   </span>
-                  <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                    {formatTokensCompact(pageDetail.contextWindow.usedTokens)} /{' '}
-                    {formatTokensCompact(pageDetail.contextWindow.windowTokens)} ·{' '}
-                    {formatUsd(activePageMeta.totalCostUsd)}
+                  <span className="inline-flex items-center gap-1.5 font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    <span>
+                      {formatTokensCompact(pageDetail.contextWindow.usedTokens)} /{' '}
+                      {formatTokensCompact(pageDetail.contextWindow.windowTokens)} ·{' '}
+                      {formatUsd(activePageMeta.totalCostUsd)}
+                    </span>
+                    <CostSourceBadge costSource={activePageMeta.costSource} />
                   </span>
                 </button>
 
@@ -811,11 +1034,251 @@ export function HistoryAndTraceTab({
       )}
 
       {subMode === 'trace' && (
-        <TraceWaterfallPanel
-          traces={traces}
-          selectedTraceId={selectedTraceId}
-          onSelectTraceId={setSelectedTraceId}
-        />
+        <div className="space-y-3">
+          <div
+            className="rounded-lg p-2.5 flex flex-wrap items-center justify-between gap-2"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
+              <select
+                aria-label="按唤醒或链路原因筛选 Trace"
+                value={traceReasonFilter}
+                onChange={(e) => {
+                  setTraceReasonFilter(e.target.value);
+                  setTracePage(1);
+                }}
+                className="rounded-md px-2 py-1 text-xs outline-none cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--bg-surface-subtle)',
+                  border: '1px solid var(--border-default)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <option value="all">全部原因 ({effectiveTotalTraces})</option>
+                {effectiveAvailableReasons.map((item) => (
+                  <option key={item.reason} value={item.reason}>
+                    {item.reason} ({item.count})
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                aria-pressed={traceOnlyErrors}
+                onClick={() => {
+                  setTraceOnlyErrors((prev) => !prev);
+                  setTracePage(1);
+                }}
+                className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors whitespace-nowrap"
+                style={{
+                  backgroundColor: traceOnlyErrors
+                    ? 'var(--status-error-bg)'
+                    : 'var(--bg-surface-subtle)',
+                  border: traceOnlyErrors
+                    ? '1px solid var(--status-error)'
+                    : '1px solid var(--border-default)',
+                  color: traceOnlyErrors ? 'var(--status-error)' : 'var(--text-secondary)',
+                }}
+              >
+                仅看错误 ({effectiveErrorTraces})
+              </button>
+
+              <div className="relative min-w-[180px] flex-1 max-w-[280px]">
+                <Search
+                  size={12}
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  style={{ color: 'var(--text-muted)' }}
+                />
+                <input
+                  type="search"
+                  value={traceSearchInput}
+                  onChange={(e) => {
+                    setTraceSearchInput(e.target.value);
+                    setTracePage(1);
+                  }}
+                  placeholder="搜索 trace_id、Span 名称、错误或属性..."
+                  aria-label="搜索 gw_spans 追踪"
+                  className="w-full rounded-md pl-7 pr-7 py-1 text-xs outline-none"
+                  style={{
+                    backgroundColor: 'var(--bg-surface-subtle)',
+                    border: '1px solid var(--border-default)',
+                    color: 'var(--text-primary)',
+                  }}
+                />
+                {traceSearchInput && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTraceSearchInput('');
+                      setDebouncedTraceSearch('');
+                      setTracePage(1);
+                    }}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer"
+                    style={{ color: 'var(--text-muted)' }}
+                    aria-label="清空 Trace 搜索词"
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 font-mono-tech text-[11px] shrink-0">
+              {traceLoading && (
+                <Loader2
+                  size={12}
+                  className="animate-spin"
+                  style={{ color: 'var(--accent-primary)' }}
+                />
+              )}
+              <span style={{ color: 'var(--text-secondary)' }}>
+                第 {tracePageResult.page} / {tracePageResult.totalPages} 页（共{' '}
+                {formatNumber(tracePageResult.total)} 条）
+              </span>
+              <div className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={traceLoading || tracePageResult.page <= 1}
+                  onClick={() => setTracePage(Math.max(1, tracePageResult.page - 1))}
+                  className="inline-flex items-center gap-0.5 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer disabled:opacity-40"
+                  style={{
+                    backgroundColor: 'var(--bg-surface-subtle)',
+                    border: '1px solid var(--border-default)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <ChevronLeft size={12} />
+                  上一页
+                </button>
+                <button
+                  type="button"
+                  disabled={traceLoading || tracePageResult.page >= tracePageResult.totalPages}
+                  onClick={() =>
+                    setTracePage(Math.min(tracePageResult.totalPages, tracePageResult.page + 1))
+                  }
+                  className="inline-flex items-center gap-0.5 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer disabled:opacity-40"
+                  style={{
+                    backgroundColor: 'var(--bg-surface-subtle)',
+                    border: '1px solid var(--border-default)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  下一页
+                  <ChevronRight size={12} />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {traceError && (
+            <div
+              className="rounded-lg p-3 text-xs flex items-center gap-2"
+              style={{
+                backgroundColor: 'var(--status-error-bg)',
+                border: '1px solid var(--status-error)',
+                color: 'var(--status-error)',
+              }}
+            >
+              <AlertTriangle size={14} className="shrink-0" />
+              <span>加载 gw_spans 分页追踪失败：{traceError}</span>
+            </div>
+          )}
+
+          <TraceWaterfallPanel
+            traces={tracePageResult.items}
+            focusedTrace={tracePageResult.focusedTrace}
+            selectedTraceId={selectedTraceId}
+            onSelectTraceId={setSelectedTraceId}
+            emptyText={
+              traceReasonFilter !== 'all' || traceOnlyErrors || debouncedTraceSearch
+                ? '当前筛选条件下无匹配的 7 日 gw_spans 追踪记录。'
+                : '近 7 日暂无 gw_spans 追踪记录。'
+            }
+          />
+
+          {tracePageResult.total > 0 && (
+            <nav
+              aria-label="Trace 分页导航"
+              className="rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              <span className="font-mono-tech text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                显示第 {traceRangeStart}–{traceRangeEnd} 条 / 共 {formatNumber(tracePageResult.total)}{' '}
+                条（每页 {tracePageResult.pageSize} 条）
+              </span>
+
+              <div className="flex items-center gap-1 font-mono-tech">
+                <button
+                  type="button"
+                  disabled={traceLoading || tracePageResult.page <= 1}
+                  onClick={() => setTracePage(Math.max(1, tracePageResult.page - 1))}
+                  className="rounded px-2 py-1 text-[11px] cursor-pointer disabled:opacity-40"
+                  style={{
+                    backgroundColor: 'var(--bg-surface-subtle)',
+                    border: '1px solid var(--border-default)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  上一页
+                </button>
+                {paginationButtons.map((item, idx) =>
+                  item === 'ellipsis' ? (
+                    <span
+                      key={`ellipsis-${idx}`}
+                      className="px-1.5 text-[11px]"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      …
+                    </span>
+                  ) : (
+                    <button
+                      key={item}
+                      type="button"
+                      disabled={traceLoading}
+                      onClick={() => setTracePage(item)}
+                      aria-current={item === tracePageResult.page ? 'page' : undefined}
+                      className="min-w-[26px] rounded px-2 py-1 text-[11px] font-medium cursor-pointer"
+                      style={{
+                        backgroundColor:
+                          item === tracePageResult.page
+                            ? 'var(--accent-primary)'
+                            : 'var(--bg-surface-subtle)',
+                        border:
+                          item === tracePageResult.page
+                            ? '1px solid var(--accent-primary)'
+                            : '1px solid var(--border-default)',
+                        color: item === tracePageResult.page ? '#FFFFFF' : 'var(--text-primary)',
+                      }}
+                    >
+                      {item}
+                    </button>
+                  ),
+                )}
+                <button
+                  type="button"
+                  disabled={traceLoading || tracePageResult.page >= tracePageResult.totalPages}
+                  onClick={() =>
+                    setTracePage(Math.min(tracePageResult.totalPages, tracePageResult.page + 1))
+                  }
+                  className="rounded px-2 py-1 text-[11px] cursor-pointer disabled:opacity-40"
+                  style={{
+                    backgroundColor: 'var(--bg-surface-subtle)',
+                    border: '1px solid var(--border-default)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  下一页
+                </button>
+              </div>
+            </nav>
+          )}
+        </div>
       )}
     </div>
   );

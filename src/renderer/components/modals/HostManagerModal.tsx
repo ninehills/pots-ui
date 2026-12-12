@@ -17,7 +17,6 @@ import {
 import type {
   AppRuntimeConfig,
   Bot,
-  DataSourceMode,
   Host,
   SshCandidateHost,
   SshConnectionInput,
@@ -31,11 +30,9 @@ interface HostManagerModalProps {
   readonly bots: readonly Bot[];
   readonly sshCandidates: readonly SshCandidateHost[];
   readonly runtimeConfig: AppRuntimeConfig | null;
-  readonly canSwitchToReal: boolean;
   readonly scanningHostIds: ReadonlySet<string>;
   readonly restartingGatewayHostIds: ReadonlySet<string>;
   readonly onClose: () => void;
-  readonly onSwitchDataSourceMode: (mode: DataSourceMode) => Promise<void>;
   readonly onUpdateLocalPotsHomes: (homes: readonly string[]) => Promise<void>;
   readonly onScanHost: (hostId: string) => void;
   readonly onRequestRestartGateway: (hostId: string) => void;
@@ -65,11 +62,9 @@ export function HostManagerModal({
   bots,
   sshCandidates,
   runtimeConfig,
-  canSwitchToReal,
   scanningHostIds,
   restartingGatewayHostIds,
   onClose,
-  onSwitchDataSourceMode,
   onUpdateLocalPotsHomes,
   onScanHost,
   onRequestRestartGateway,
@@ -112,23 +107,11 @@ export function HostManagerModal({
 
   if (!open) return null;
 
-  const currentMode: DataSourceMode = runtimeConfig?.mode ?? 'demo';
   const configuredLocalHomes =
     runtimeConfig && runtimeConfig.localPotsHomes.length > 0
       ? runtimeConfig.localPotsHomes
       : ['~/.pots'];
   const effectiveLocalHomes = runtimeConfig?.effectiveLocalHomes ?? [];
-
-  const handleModeToggle = async (mode: DataSourceMode) => {
-    if (savingConfig || mode === currentMode) return;
-    if (mode === 'real' && !canSwitchToReal) return;
-    setSavingConfig(true);
-    try {
-      await onSwitchDataSourceMode(mode);
-    } finally {
-      setSavingConfig(false);
-    }
-  };
 
   const handleAddLocalHome = async () => {
     const trimmed = newHomePath.trim();
@@ -287,48 +270,11 @@ export function HostManagerModal({
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-1.5 text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
                 <Database size={14} style={{ color: 'var(--accent-primary)' }} />
-                数据源与本地 $POTS_HOME 路径
+                本地 $POTS_HOME 扫描路径管理
               </div>
-
-              <div
-                className="inline-flex rounded-lg p-0.5"
-                style={{
-                  backgroundColor: 'var(--bg-surface-subtle)',
-                  border: '1px solid var(--border-subtle)',
-                }}
-              >
-                <button
-                  type="button"
-                  disabled={!canSwitchToReal || savingConfig}
-                  onClick={() => void handleModeToggle('real')}
-                  className="rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer disabled:opacity-45"
-                  style={{
-                    backgroundColor: currentMode === 'real' ? 'var(--bg-surface)' : 'transparent',
-                    color: currentMode === 'real' ? 'var(--status-working)' : 'var(--text-secondary)',
-                    boxShadow: currentMode === 'real' ? 'var(--shadow-sm)' : 'none',
-                  }}
-                  title={
-                    canSwitchToReal
-                      ? '扫描本机 ~/.pots 与已配置 SSH 主机真实运行数据'
-                      : '当前为纯浏览器预览环境，请在 Electron 桌面应用中切换真实集群'
-                  }
-                >
-                  真实集群
-                </button>
-                <button
-                  type="button"
-                  disabled={savingConfig}
-                  onClick={() => void handleModeToggle('demo')}
-                  className="rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer disabled:opacity-45"
-                  style={{
-                    backgroundColor: currentMode === 'demo' ? 'var(--bg-surface)' : 'transparent',
-                    color: currentMode === 'demo' ? 'var(--status-waiting)' : 'var(--text-secondary)',
-                    boxShadow: currentMode === 'demo' ? 'var(--shadow-sm)' : 'none',
-                  }}
-                >
-                  只读演示模式 (Demo)
-                </button>
-              </div>
+              <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                实时只读扫描本机与 SSH 远端集群
+              </span>
             </div>
 
             <div className="space-y-1.5">

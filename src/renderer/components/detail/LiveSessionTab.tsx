@@ -11,11 +11,13 @@ import {
   Terminal,
   Zap,
 } from 'lucide-react';
-import { countSubagentNodes, filterSubagentTree, flattenSubagentNodes } from '../../data/deepSessions';
-import type { Bot, DataSourceMode, LiveSession, SubagentTaskNode } from '../../types/pots';
+import { countSubagentNodes, filterSubagentTree, flattenSubagentNodes } from '../../utils/subagentTree';
+import type { Bot, LiveSession, SubagentTaskNode } from '../../types/pots';
 import {
   formatCountdown,
+  formatDateTimeFull,
   formatDurationMs,
+  formatEdgeAgeShort,
   formatNumber,
   formatPercent,
   formatRelativePast,
@@ -24,14 +26,13 @@ import {
   formatUsd,
   getContextUsageMetrics,
   getSubagentStatusMeta,
-  resolveReferenceNowMs,
 } from '../../utils/format';
+import { CostSourceBadge, SubagentStatusBadge } from '../common/StatusBadge';
 
 interface LiveSessionTabProps {
   readonly bot: Bot;
   readonly liveSession: LiveSession;
   readonly subagentTree: readonly SubagentTaskNode[];
-  readonly dataSourceMode: DataSourceMode;
   readonly definitionError?: string;
   readonly onJumpToTrace: (traceId: string) => void;
   readonly onInspectSubagent: (childId: string) => void;
@@ -62,7 +63,6 @@ export function LiveSessionTab({
   bot,
   liveSession,
   subagentTree,
-  dataSourceMode,
   definitionError,
   onJumpToTrace,
   onInspectSubagent,
@@ -77,9 +77,6 @@ export function LiveSessionTab({
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
-    if (dataSourceMode !== 'real') {
-      return;
-    }
     setLiveNowMs(Date.now());
     const timerId = window.setInterval(() => {
       setLiveNowMs(Date.now());
@@ -87,9 +84,9 @@ export function LiveSessionTab({
     return () => {
       window.clearInterval(timerId);
     };
-  }, [dataSourceMode]);
+  }, []);
 
-  const referenceNowMs = resolveReferenceNowMs(dataSourceMode, liveNowMs);
+  const referenceNowMs = liveNowMs;
 
   const { ratio: ctxRatio, percentRounded, barColor: ctxBarColor } = getContextUsageMetrics(
     bot.context.usedTokens,
@@ -371,7 +368,7 @@ export function LiveSessionTab({
             </span>
           </div>
 
-          <div className="flex items-baseline justify-between font-mono-tech">
+          <div className="flex items-baseline justify-between gap-2 flex-wrap font-mono-tech">
             <span
               className="text-base font-semibold"
               style={{
@@ -380,8 +377,9 @@ export function LiveSessionTab({
             >
               {formatPercent(cacheHitRatio)}
             </span>
-            <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-              本页等效成本 {formatUsd(cacheStats.costUsd)}
+            <span className="inline-flex items-center gap-1.5 text-xs" style={{ color: 'var(--text-secondary)' }}>
+              <span>本页等效成本 {formatUsd(cacheStats.costUsd)}</span>
+              <CostSourceBadge costSource={cacheStats.costSource} />
             </span>
           </div>
 
@@ -528,15 +526,7 @@ export function LiveSessionTab({
                         >
                           {node.title}
                         </span>
-                        <span
-                          className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold shrink-0"
-                          style={{
-                            backgroundColor: statusMeta.bgVar,
-                            color: statusMeta.colorVar,
-                          }}
-                        >
-                          {statusMeta.label}
-                        </span>
+                        <SubagentStatusBadge status={node.status} compact />
                         {node.background && (
                           <span
                             className="font-mono-tech text-[10px] px-1 rounded shrink-0"
@@ -600,9 +590,29 @@ export function LiveSessionTab({
                               : node.durationMs,
                           )}
                         </span>
-                        <span>
-                          {formatTokensCompact(node.tokenUsage.totalTokens)} tok ·{' '}
-                          {formatUsd(node.tokenUsage.costUsd)}
+                        {(() => {
+                          const activityTimestamp =
+                            node.stoppedAt ?? node.endedAt ?? node.lastActivityAt;
+                          const activityPrefix = node.isActive
+                            ? '最近活动'
+                            : node.stoppedAt !== undefined
+                              ? '停止于'
+                              : '结束于';
+                          return (
+                            <span
+                              style={{ color: 'var(--text-muted)' }}
+                              title={`${activityPrefix}：${formatDateTimeFull(activityTimestamp)}`}
+                            >
+                              {activityPrefix} {formatEdgeAgeShort(activityTimestamp, referenceNowMs)}
+                            </span>
+                          );
+                        })()}
+                        <span className="inline-flex items-center gap-1">
+                          <span>
+                            {formatTokensCompact(node.tokenUsage.totalTokens)} tok ·{' '}
+                            {formatUsd(node.tokenUsage.costUsd)}
+                          </span>
+                          <CostSourceBadge costSource={node.tokenUsage.costSource} />
                         </span>
                         {node.waitingMessagesCount > 0 && (
                           <span style={{ color: 'var(--status-waiting)' }}>

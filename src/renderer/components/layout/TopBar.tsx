@@ -2,7 +2,6 @@ import { BarChart3, Moon, Network, Server, Sun } from 'lucide-react';
 import type {
   Bot,
   BotRuntimeStatus,
-  DataSourceMode,
   Host,
   PrimaryViewMode,
   ThemeMode,
@@ -13,12 +12,9 @@ interface TopBarProps {
   readonly bots: readonly Bot[];
   readonly viewMode: PrimaryViewMode;
   readonly theme: ThemeMode;
-  readonly dataSourceMode: DataSourceMode;
-  readonly canSwitchToReal: boolean;
   readonly activeStatusFilter: BotRuntimeStatus | 'all';
   readonly onChangeViewMode: (mode: PrimaryViewMode) => void;
   readonly onSelectStatusFilter: (status: BotRuntimeStatus) => void;
-  readonly onSwitchDataSourceMode: (mode: DataSourceMode) => void;
   readonly onOpenHostManager: () => void;
   readonly onToggleTheme: () => void;
 }
@@ -36,12 +32,9 @@ export function TopBar({
   bots,
   viewMode,
   theme,
-  dataSourceMode,
-  canSwitchToReal,
   activeStatusFilter,
   onChangeViewMode,
   onSelectStatusFilter,
-  onSwitchDataSourceMode,
   onOpenHostManager,
   onToggleTheme,
 }: TopBarProps) {
@@ -197,55 +190,6 @@ export function TopBar({
             全局 Tokens
           </button>
         </div>
-
-        {dataSourceMode === 'real' ? (
-          <button
-            type="button"
-            onClick={onOpenHostManager}
-            className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors hover:opacity-85 whitespace-nowrap shrink-0"
-            style={{
-              backgroundColor: 'var(--status-working-bg)',
-              border: '1px solid var(--status-working)',
-              color: 'var(--status-working)',
-            }}
-            title="当前连接真实本机与 SSH 集群，点击管理数据源或本地路径"
-          >
-            <span
-              className="w-2 h-2 rounded-full shrink-0"
-              style={{ backgroundColor: 'var(--status-working)' }}
-            />
-            真实数据
-          </button>
-        ) : (
-          <div
-            className="inline-flex items-center gap-1.5 rounded-full pl-2.5 pr-1 py-0.5 text-xs font-medium whitespace-nowrap shrink-0"
-            style={{
-              backgroundColor: 'var(--status-waiting-bg)',
-              border: '1px solid var(--status-waiting)',
-              color: 'var(--status-waiting)',
-            }}
-          >
-            <span
-              className="w-2 h-2 rounded-full shrink-0"
-              style={{ backgroundColor: 'var(--status-waiting)' }}
-            />
-            <span>演示模式 (Demo)</span>
-            {canSwitchToReal && (
-              <button
-                type="button"
-                onClick={() => onSwitchDataSourceMode('real')}
-                className="rounded-full px-2 py-0.5 text-[11px] font-semibold cursor-pointer transition-colors hover:opacity-90"
-                style={{
-                  backgroundColor: 'var(--status-waiting)',
-                  color: '#FFFFFF',
-                }}
-                title="退出演示模式并切换回真实集群"
-              >
-                切回真实
-              </button>
-            )}
-          </div>
-        )}
 
         <button
           type="button"

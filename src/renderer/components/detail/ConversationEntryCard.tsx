@@ -15,6 +15,7 @@ import {
   getSubmissionUiStatusMeta,
 } from '../../utils/format';
 import { CopyButton } from '../common/CopyButton';
+import { CostSourceBadge } from '../common/StatusBadge';
 
 interface ConversationEntryCardProps {
   readonly entry: ConversationEntryDetail;
@@ -229,6 +230,7 @@ export function ConversationEntryCard({
           <span className="font-semibold" style={{ color: 'var(--accent-primary)' }}>
             {formatUsd(entry.usage.costUsd)}
           </span>
+          <CostSourceBadge costSource={entry.usage.costSource} />
         </div>
       )}
 
@@ -253,7 +255,7 @@ export function ConversationEntryCard({
               ) : (
                 <ChevronRight size={13} className="shrink-0" />
               )}
-              <Brain size={12} className="shrink-0" style={{ color: 'var(--edge-interbot)' }} />
+              <Brain size={12} className="shrink-0" style={{ color: 'var(--edge-mention-active)' }} />
               <span className="shrink-0 font-semibold">思考推理</span>
               {!thinkingExpanded && entry.thinkingSummary && (
                 <span className="ellipsis-line opacity-85" style={{ color: 'var(--text-muted)' }}>

@@ -13,7 +13,6 @@ import {
 import type {
   Bot,
   BotDetailBundle,
-  DataSourceMode,
   DetailTabKey,
   Host,
   InterBotMessage,
@@ -34,7 +33,6 @@ interface BotDetailWorkspaceProps {
   readonly bot: Bot;
   readonly host: Host;
   readonly detail: BotDetailBundle | null;
-  readonly dataSourceMode: DataSourceMode;
   readonly allHosts: readonly Host[];
   readonly allBots: readonly Bot[];
   readonly allInterBotMessages: readonly InterBotMessage[];
@@ -56,6 +54,7 @@ interface BotDetailWorkspaceProps {
     sourceContext?: {
       readonly sourceTab: 'live' | 'messages';
       readonly sourceSubTab?: 'interbot' | 'channel';
+      readonly ownerBotId?: string;
     },
   ) => void;
   readonly onInspectSubagent: (childId: string) => void;
@@ -83,7 +82,6 @@ export function BotDetailWorkspace({
   bot,
   host,
   detail,
-  dataSourceMode,
   allHosts,
   allBots,
   allInterBotMessages,
@@ -260,7 +258,6 @@ export function BotDetailWorkspace({
                 bot={bot}
                 liveSession={detail.liveSession}
                 subagentTree={detail.subagentTree}
-                dataSourceMode={dataSourceMode}
                 definitionError={detail.config.definitionError}
                 onJumpToTrace={(traceId) => onJumpToTrace(traceId, { sourceTab: 'live' })}
                 onInspectSubagent={onInspectSubagent}
@@ -272,6 +269,7 @@ export function BotDetailWorkspace({
                 botId={bot.id}
                 history={detail.history}
                 traces={detail.traces}
+                traceSummary={detail.traceSummary}
                 subagentTree={detail.subagentTree}
                 submissions={detail.submissions}
                 traceFocusIntent={traceFocusIntent}
@@ -308,8 +306,12 @@ export function BotDetailWorkspace({
                 filterIntent={messageFilterIntent}
                 compactLayout={!fullWidth}
                 onConsumeFilterIntent={onConsumeMessageFilterIntent}
-                onJumpToTrace={(traceId, sourceSubTab) =>
-                  onJumpToTrace(traceId, { sourceTab: 'messages', sourceSubTab })
+                onJumpToTrace={(traceId, sourceSubTab, ownerBotId) =>
+                  onJumpToTrace(traceId, {
+                    sourceTab: 'messages',
+                    sourceSubTab,
+                    ownerBotId,
+                  })
                 }
               />
             )}

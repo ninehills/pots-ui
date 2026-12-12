@@ -1,8 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, BarChart3 } from 'lucide-react';
-import { buildTokenUsageForBot, getBillingKind } from '../../data/botDetails';
+import {
+  mergeCostSources,
+  resolveModelBillingKind,
+  roundMicroUsd,
+} from '../../../shared/modelPricing';
 import type {
   Bot,
+  CostSource,
   Host,
   ModelTokenDistribution,
   TokenTimeRange,
@@ -15,6 +20,7 @@ import {
   formatTokensCompact,
   formatUsd,
 } from '../../utils/format';
+import { CostSourceBadge } from '../common/StatusBadge';
 
 interface TokensAnalyticsTabProps {
   readonly scope: 'bot' | 'global';
@@ -29,6 +35,13 @@ interface TokensAnalyticsTabProps {
 }
 
 type SortKey = 'totalTokens' | 'cacheRate' | 'requests' | 'costUsd';
+
+const EMPTY_TOKEN_METRIC: TokenUsageMetric = {
+  hourly24h: [],
+  daily7d: [],
+  daily30d: [],
+  byModel: [],
+};
 
 function selectBucketsByRange(
   metric: TokenUsageMetric,
@@ -97,28 +110,48 @@ export function TokensAnalyticsTab({
   const filteredBots = useMemo(() => {
     return bots.filter((item) => {
       if (effectiveScope === 'bot' && bot && item.id !== bot.id) return false;
-      if (effectiveScope === 'global' && hostFilter !== 'all' && item.hostId !== hostFilter) return false;
-      if (effectiveScope === 'global' && modelFilter !== 'all' && item.model !== modelFilter) return false;
+      if (effectiveScope === 'global' && hostFilter !== 'all' && item.hostId !== hostFilter) {
+        return false;
+      }
+      if (effectiveScope === 'global' && modelFilter !== 'all') {
+        const botSpecific = globalMetric.byBot?.[item.id];
+        const usesFilteredModel =
+          item.model === modelFilter ||
+          Boolean(botSpecific?.byModel.some((m) => m.model === modelFilter));
+        if (!usesFilteredModel) return false;
+      }
       return true;
     });
-  }, [bots, bot, effectiveScope, hostFilter, modelFilter]);
+  }, [bots, bot, effectiveScope, globalMetric.byBot, hostFilter, modelFilter]);
 
   const perBotSeries = useMemo(() => {
     return filteredBots.map((item) => {
       const metric =
-        effectiveScope === 'bot' && bot && item.id === bot.id && botMetric
-          ? botMetric
-          : buildTokenUsageForBot(item);
+        effectiveScope === 'bot' && bot && item.id === bot.id
+          ? (botMetric ?? globalMetric.byBot?.[item.id] ?? EMPTY_TOKEN_METRIC)
+          : (globalMetric.byBot?.[item.id] ?? EMPTY_TOKEN_METRIC);
       return {
         bot: item,
+        metric,
         buckets: selectBucketsByRange(metric, range),
       };
     });
-  }, [filteredBots, effectiveScope, bot, botMetric, range]);
+  }, [filteredBots, effectiveScope, bot, botMetric, globalMetric.byBot, range]);
 
   const buckets = useMemo<readonly TokenUsageBucket[]>(() => {
+    const isUnfilteredGlobal =
+      effectiveScope === 'global' && hostFilter === 'all' && modelFilter === 'all';
+    const globalRangeBuckets = selectBucketsByRange(globalMetric, range);
+    if (isUnfilteredGlobal && globalRangeBuckets.length > 0 && !globalMetric.byBot) {
+      return globalRangeBuckets;
+    }
+
     const template =
-      perBotSeries[0]?.buckets ?? selectBucketsByRange(globalMetric, range);
+      perBotSeries.find((entry) => entry.buckets.length > 0)?.buckets ?? globalRangeBuckets;
+    if (template.length === 0) {
+      return [];
+    }
+
     if (perBotSeries.length === 0) {
       return template.map((base) => ({
         ...base,
@@ -166,12 +199,12 @@ export function TokensAnalyticsTab({
         cacheReadTokens,
         cacheWriteTokens,
         outputTokens,
-        costUsd: Number(costUsd.toFixed(2)),
+        costUsd: roundMicroUsd(costUsd),
         lowCacheRequests,
-        lowCacheCostUsd: Number(lowCacheCostUsd.toFixed(2)),
+        lowCacheCostUsd: roundMicroUsd(lowCacheCostUsd),
       };
     });
-  }, [perBotSeries, globalMetric, range, effectiveScope, bot?.model]);
+  }, [perBotSeries, globalMetric, range, effectiveScope, hostFilter, modelFilter, bot?.model]);
 
   const summary = useMemo(() => {
     let cacheRead = 0;
@@ -202,9 +235,10 @@ export function TokensAnalyticsTab({
     return {
       totalTokens,
       totalInput,
+      cacheReadTokens: cacheRead,
       output,
       cacheRatio,
-      costUsd: Number(costUsd.toFixed(2)),
+      costUsd: roundMicroUsd(costUsd),
       requests,
       lowCacheRequests,
       lowCacheCostRatio,
@@ -223,47 +257,123 @@ export function TokensAnalyticsTab({
         cacheWriteTokens: number;
         outputTokens: number;
         equivalentCostUsd: number;
+        costSources: (CostSource | undefined)[];
       }
     >();
 
-    for (const entry of perBotSeries) {
-      const model = entry.bot.model;
-      let agg = modelMap.get(model);
-      if (!agg) {
-        agg = {
-          model,
-          billingKind: getBillingKind(model),
-          requests: 0,
-          uncachedInputTokens: 0,
-          cacheReadTokens: 0,
-          cacheWriteTokens: 0,
-          outputTokens: 0,
-          equivalentCostUsd: 0,
-        };
-        modelMap.set(model, agg);
+    const appendDist = (entry: ModelTokenDistribution) => {
+      if (effectiveScope === 'global' && modelFilter !== 'all' && entry.model !== modelFilter) {
+        return;
       }
+      const existing = modelMap.get(entry.model);
+      if (existing) {
+        existing.requests += entry.requests;
+        existing.uncachedInputTokens += entry.uncachedInputTokens;
+        existing.cacheReadTokens += entry.cacheReadTokens;
+        existing.cacheWriteTokens += entry.cacheWriteTokens;
+        existing.outputTokens += entry.outputTokens;
+        existing.equivalentCostUsd += entry.equivalentCostUsd;
+        existing.costSources.push(entry.costSource);
+        return;
+      }
+      modelMap.set(entry.model, {
+        model: entry.model,
+        billingKind: entry.billingKind ?? resolveModelBillingKind(entry.model),
+        requests: entry.requests,
+        uncachedInputTokens: entry.uncachedInputTokens,
+        cacheReadTokens: entry.cacheReadTokens,
+        cacheWriteTokens: entry.cacheWriteTokens,
+        outputTokens: entry.outputTokens,
+        equivalentCostUsd: entry.equivalentCostUsd,
+        costSources: [entry.costSource],
+      });
+    };
 
-      for (const b of entry.buckets) {
-        agg.requests += b.requests;
-        agg.uncachedInputTokens += b.uncachedInputTokens;
-        agg.cacheReadTokens += b.cacheReadTokens;
-        agg.cacheWriteTokens += b.cacheWriteTokens;
-        agg.outputTokens += b.outputTokens;
-        agg.equivalentCostUsd += b.costUsd;
+    let hasDirectByModel = false;
+    for (const entry of perBotSeries) {
+      if (entry.metric.byModel.length > 0) {
+        hasDirectByModel = true;
+        for (const dist of entry.metric.byModel) {
+          appendDist(dist);
+        }
+      }
+    }
+
+    if (!hasDirectByModel && effectiveScope === 'global' && hostFilter === 'all') {
+      for (const dist of globalMetric.byModel) {
+        appendDist(dist);
+      }
+    }
+
+    if (modelMap.size === 0) {
+      for (const entry of perBotSeries) {
+        const model = entry.bot.model;
+        if (effectiveScope === 'global' && modelFilter !== 'all' && model !== modelFilter) {
+          continue;
+        }
+        let requests = 0;
+        let uncachedInputTokens = 0;
+        let cacheReadTokens = 0;
+        let cacheWriteTokens = 0;
+        let outputTokens = 0;
+        let equivalentCostUsd = 0;
+        for (const b of entry.buckets) {
+          requests += b.requests;
+          uncachedInputTokens += b.uncachedInputTokens;
+          cacheReadTokens += b.cacheReadTokens;
+          cacheWriteTokens += b.cacheWriteTokens;
+          outputTokens += b.outputTokens;
+          equivalentCostUsd += b.costUsd;
+        }
+        if (requests === 0 && uncachedInputTokens + cacheReadTokens + outputTokens === 0) {
+          continue;
+        }
+        appendDist({
+          model,
+          billingKind: resolveModelBillingKind(model),
+          requests,
+          uncachedInputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          outputTokens,
+          equivalentCostUsd: roundMicroUsd(equivalentCostUsd),
+          costSource: entry.bot.tokenSummary24h.costSource,
+        });
       }
     }
 
     return Array.from(modelMap.values())
-      .map((item) => ({
-        ...item,
-        equivalentCostUsd: Number(item.equivalentCostUsd.toFixed(2)),
-      }))
+      .map((item) => {
+        const costSource = mergeCostSources(item.costSources);
+        return {
+          model: item.model,
+          billingKind: item.billingKind,
+          requests: item.requests,
+          uncachedInputTokens: item.uncachedInputTokens,
+          cacheReadTokens: item.cacheReadTokens,
+          cacheWriteTokens: item.cacheWriteTokens,
+          outputTokens: item.outputTokens,
+          equivalentCostUsd: roundMicroUsd(item.equivalentCostUsd),
+          ...(costSource ? { costSource } : {}),
+        };
+      })
       .sort(
         (a, b) =>
           b.cacheReadTokens + b.uncachedInputTokens + b.cacheWriteTokens + b.outputTokens -
           (a.cacheReadTokens + a.uncachedInputTokens + a.cacheWriteTokens + a.outputTokens),
       );
-  }, [perBotSeries]);
+  }, [perBotSeries, effectiveScope, hostFilter, modelFilter, globalMetric.byModel]);
+
+  const summaryCostSource = useMemo<CostSource | undefined>(() => {
+    const sources: (CostSource | undefined)[] = [];
+    for (const dist of modelDistributions) {
+      sources.push(dist.costSource);
+    }
+    for (const entry of perBotSeries) {
+      sources.push(entry.bot.tokenSummary24h.costSource);
+    }
+    return mergeCostSources(sources);
+  }, [modelDistributions, perBotSeries]);
 
   const maxBucketTokens = useMemo(() => {
     let maxVal = 1;
@@ -284,7 +394,7 @@ export function TokensAnalyticsTab({
   }, [modelDistributions]);
 
   const tableRows = useMemo(() => {
-    const rows = perBotSeries.map(({ bot: item, buckets: itemBuckets }) => {
+    const rows = perBotSeries.map(({ bot: item, metric, buckets: itemBuckets }) => {
       let cacheRead = 0;
       let uncached = 0;
       let cacheWrite = 0;
@@ -304,13 +414,18 @@ export function TokensAnalyticsTab({
       const input = cacheRead + uncached + cacheWrite;
       const totalTokens = input + output;
       const cacheRate = input > 0 ? cacheRead / input : 0;
+      const costSource = mergeCostSources([
+        ...metric.byModel.map((m) => m.costSource),
+        item.tokenSummary24h.costSource,
+      ]);
 
       return {
         bot: item,
         totalTokens,
         cacheRate,
         requests,
-        costUsd: Number(costUsd.toFixed(2)),
+        costUsd: roundMicroUsd(costUsd),
+        costSource,
       };
     });
 
@@ -321,7 +436,16 @@ export function TokensAnalyticsTab({
     return rows;
   }, [perBotSeries, sortKey, sortAsc]);
 
-  const uniqueModels = useMemo(() => Array.from(new Set(bots.map((b) => b.model))), [bots]);
+  const uniqueModels = useMemo(() => {
+    const set = new Set<string>();
+    for (const b of bots) {
+      if (b.model) set.add(b.model);
+    }
+    for (const m of globalMetric.byModel) {
+      if (m.model) set.add(m.model);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [bots, globalMetric.byModel]);
 
   const handleSort = (key: SortKey) => {
     if (sortKey === key) {
@@ -333,7 +457,9 @@ export function TokensAnalyticsTab({
   };
 
   const hoveredBucket = hoveredBucketIdx !== null ? buckets[hoveredBucketIdx] : undefined;
-  const hasSubscriptionModel = modelDistributions.some((m) => m.billingKind === 'subscription');
+  const hasSubscriptionModel =
+    modelDistributions.some((m) => m.billingKind === 'subscription') ||
+    filteredBots.some((b) => resolveModelBillingKind(b.model) === 'subscription');
 
   const svgHeight = 224;
   const padLeft = 54;
@@ -480,8 +606,8 @@ export function TokensAnalyticsTab({
           >
             {formatPercent(summary.cacheRatio)}
           </div>
-          <div className="font-mono-tech text-[10px]" style={{ color: 'var(--status-working)' }}>
-            较上一周期 +2.4%
+          <div className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+            缓存命中 {formatTokensCompact(summary.cacheReadTokens)} · {formatNumber(summary.requests)} 次请求
           </div>
         </div>
 
@@ -489,14 +615,19 @@ export function TokensAnalyticsTab({
           className="rounded-lg p-3 space-y-1"
           style={{ backgroundColor: 'var(--bg-surface)', border: '1px solid var(--border-subtle)' }}
         >
-          <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-            等效 API 成本总额
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+              等效 API 成本总额
+            </span>
+            <CostSourceBadge costSource={summaryCostSource} />
           </div>
           <div className="font-mono-tech text-lg font-semibold" style={{ color: 'var(--text-primary)' }}>
             {formatUsd(summary.costUsd)}
           </div>
-          <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-            {hasSubscriptionModel ? '含订阅额度（等效目录参考价）' : `${formatNumber(summary.requests)} 次请求`}
+          <div className="text-[10px] ellipsis-line" style={{ color: 'var(--text-muted)' }}>
+            {hasSubscriptionModel
+              ? '含订阅通道模型（按 Models.dev 目录参考价折算）'
+              : `${formatNumber(summary.requests)} 次模型请求`}
           </div>
         </div>
 
@@ -681,10 +812,10 @@ export function TokensAnalyticsTab({
       >
         <div className="flex items-center justify-between gap-2">
           <div className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-            模型分布横向对比
+            模型分布横向对比（真实 SQLite 聚合）
           </div>
           <span className="font-mono-tech text-[11px]" style={{ color: 'var(--text-muted)' }}>
-            口径：{range === '24h' ? '近 24 小时' : range === '7d' ? '近 7 天' : '近 30 天'} · {modelDistributions.length} 个模型
+            近 30 天采样 · {modelDistributions.length} 个模型
           </span>
         </div>
 
@@ -708,9 +839,13 @@ export function TokensAnalyticsTab({
 
               return (
                 <div key={item.model} className="space-y-1">
-                  <div className="flex items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center justify-between gap-2 text-xs flex-wrap">
                     <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="font-mono-tech font-medium ellipsis-line" style={{ color: 'var(--text-primary)' }}>
+                      <span
+                        className="font-mono-tech font-medium ellipsis-line"
+                        style={{ color: 'var(--text-primary)' }}
+                        title={item.model}
+                      >
                         {item.model}
                       </span>
                       <span
@@ -723,10 +858,11 @@ export function TokensAnalyticsTab({
                       >
                         {billingLabel}
                       </span>
+                      <CostSourceBadge costSource={item.costSource} />
                     </div>
                     <div className="font-mono-tech text-[11px] shrink-0" style={{ color: 'var(--text-secondary)' }}>
                       {formatTokensCompact(total)} · {formatNumber(item.requests)} req · cache {formatPercent(cacheRatio, 0)} ·{' '}
-                      {formatUsd(item.equivalentCostUsd)}
+                      <strong style={{ color: 'var(--text-primary)' }}>{formatUsd(item.equivalentCostUsd)}</strong>
                     </div>
                   </div>
                   <div
@@ -821,7 +957,7 @@ export function TokensAnalyticsTab({
               </tr>
             </thead>
             <tbody className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-              {tableRows.map(({ bot: rowBot, totalTokens, cacheRate, requests, costUsd }) => {
+              {tableRows.map(({ bot: rowBot, totalTokens, cacheRate, requests, costUsd, costSource }) => {
                 const clickable = effectiveScope === 'global' && Boolean(onSelectBotFromGlobal);
                 return (
                   <tr
@@ -845,7 +981,11 @@ export function TokensAnalyticsTab({
                         {rowBot.hostId}
                       </span>
                     </td>
-                    <td className="py-2 px-2 font-mono-tech text-[11px] max-w-[180px] ellipsis-line" style={{ color: 'var(--text-secondary)' }} title={rowBot.model}>
+                    <td
+                      className="py-2 px-2 font-mono-tech text-[11px] max-w-[180px] ellipsis-line"
+                      style={{ color: 'var(--text-secondary)' }}
+                      title={rowBot.model}
+                    >
                       {rowBot.model}
                     </td>
                     <td className="py-2 px-2 font-mono-tech text-right" style={{ color: 'var(--text-primary)' }}>
@@ -861,7 +1001,10 @@ export function TokensAnalyticsTab({
                       {formatNumber(requests)}
                     </td>
                     <td className="py-2 px-3 font-mono-tech text-right font-medium" style={{ color: 'var(--text-primary)' }}>
-                      {formatUsd(costUsd)}
+                      <span className="inline-flex items-center justify-end gap-1.5">
+                        <span>{formatUsd(costUsd)}</span>
+                        <CostSourceBadge costSource={costSource} />
+                      </span>
                     </td>
                   </tr>
                 );

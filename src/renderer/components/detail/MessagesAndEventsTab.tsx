@@ -30,7 +30,11 @@ interface MessagesAndEventsTabProps {
   readonly filterIntent: MessageFilterIntent | null;
   readonly compactLayout: boolean;
   readonly onConsumeFilterIntent: (seq: number) => void;
-  readonly onJumpToTrace: (traceId: string, sourceSubTab: 'interbot' | 'channel') => void;
+  readonly onJumpToTrace: (
+    traceId: string,
+    sourceSubTab: 'interbot' | 'channel',
+    ownerBotId?: string,
+  ) => void;
 }
 
 export function MessagesAndEventsTab({
@@ -299,7 +303,7 @@ export function MessagesAndEventsTab({
                     {group.items.length} 步接力
                   </span>
                 </div>
-                <div className="space-y-2 pl-2 border-l-2" style={{ borderColor: 'var(--edge-interbot)' }}>
+                <div className="space-y-2 pl-2 border-l-2" style={{ borderColor: 'var(--edge-mention-active)' }}>
                   {group.items.map((item) => (
                     <div
                       key={item.id}
@@ -314,7 +318,7 @@ export function MessagesAndEventsTab({
                           <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
                             {item.fromBotId}
                           </span>
-                          <ArrowRight size={12} style={{ color: 'var(--edge-interbot)' }} />
+                          <ArrowRight size={12} style={{ color: 'var(--edge-mention-active)' }} />
                           <span className="font-semibold" style={{ color: 'var(--accent-primary)' }}>
                             {item.toBotId}
                           </span>
@@ -346,7 +350,13 @@ export function MessagesAndEventsTab({
                           {item.traceId && (
                             <button
                               type="button"
-                              onClick={() => onJumpToTrace(item.traceId!, 'interbot')}
+                              onClick={() =>
+                                onJumpToTrace(
+                                  item.traceId!,
+                                  'interbot',
+                                  item.traceOwnerBotId ?? item.toBotId,
+                                )
+                              }
                               className="inline-flex items-center gap-0.5 cursor-pointer"
                               style={{ color: 'var(--accent-primary)' }}
                             >
@@ -496,7 +506,13 @@ export function MessagesAndEventsTab({
                         {msg.traceId && (
                           <button
                             type="button"
-                            onClick={() => onJumpToTrace(msg.traceId!, 'interbot')}
+                            onClick={() =>
+                              onJumpToTrace(
+                                msg.traceId!,
+                                'interbot',
+                                msg.traceOwnerBotId ?? msg.toBotId,
+                              )
+                            }
                             className="font-mono-tech text-[11px] inline-flex items-center gap-1 cursor-pointer"
                             style={{ color: 'var(--accent-primary)' }}
                           >

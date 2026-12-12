@@ -1,17 +1,11 @@
 import type {
   BotRuntimeStatus,
   ChannelPlatform,
-  DataSourceMode,
+  CostSource,
   SubagentStatus,
   SubmissionUiStatus,
   WakeDecision,
 } from '../types/pots';
-
-export const BASE_NOW_MS = new Date('2026-12-12T17:45:00+08:00').getTime();
-
-export function resolveReferenceNowMs(mode: DataSourceMode, liveNowMs = Date.now()): number {
-  return mode === 'demo' ? BASE_NOW_MS : liveNowMs;
-}
 
 export function formatTokensCompact(value: number): string {
   if (value >= 1_000_000) {
@@ -29,10 +23,14 @@ export function formatNumber(value: number): string {
 }
 
 export function formatUsd(value: number): string {
-  if (value === 0) {
+  if (!Number.isFinite(value) || value === 0) {
     return '$0.00';
   }
-  if (value < 0.01) {
+  const abs = Math.abs(value);
+  if (abs < 0.0001) {
+    return value < 0 ? '-<$0.0001' : '<$0.0001';
+  }
+  if (abs < 0.01) {
     return `$${value.toFixed(4)}`;
   }
   return `$${value.toFixed(2)}`;
@@ -59,11 +57,23 @@ export function formatDateTimeShort(timestamp: number): string {
   return `${mo}-${dd} ${hh}:${mm}`;
 }
 
+export function formatDateTimeFull(timestamp: number): string {
+  const date = new Date(timestamp);
+  const yyyy = date.getFullYear();
+  const mo = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const ss = String(date.getSeconds()).padStart(2, '0');
+  return `${yyyy}-${mo}-${dd} ${hh}:${mm}:${ss}`;
+}
+
 export function formatDurationMs(ms: number): string {
-  if (ms < 1000) {
-    return `${Math.round(ms)}ms`;
+  const safeMs = Math.max(0, ms);
+  if (safeMs < 1000) {
+    return `${Math.round(safeMs)}ms`;
   }
-  const sec = ms / 1000;
+  const sec = safeMs / 1000;
   if (sec < 60) {
     return `${sec.toFixed(sec >= 10 ? 0 : 1)}s`;
   }
@@ -78,7 +88,7 @@ export function formatDurationMs(ms: number): string {
   return remSec > 0 ? `${totalMin}m ${remSec}s` : `${totalMin}m`;
 }
 
-export function formatCountdown(dueAt: number, nowMs: number): string {
+export function formatCountdown(dueAt: number, nowMs = Date.now()): string {
   const diff = dueAt - nowMs;
   if (diff <= 0) {
     return '即将触发';
@@ -86,15 +96,86 @@ export function formatCountdown(dueAt: number, nowMs: number): string {
   return `in ${formatDurationMs(diff)}`;
 }
 
-export function formatRelativePast(timestamp: number, nowMs: number): string {
+export function formatRelativePast(timestamp: number, nowMs = Date.now()): string {
   const diff = Math.max(0, nowMs - timestamp);
   if (diff < 60_000) {
     return `${Math.max(1, Math.round(diff / 1000))}s 前`;
   }
   if (diff < 3_600_000) {
-    return `${Math.round(diff / 60_000)}m 前`;
+    return `${Math.floor(diff / 60_000)}m 前`;
   }
-  return `${Math.round(diff / 3_600_000)}h 前`;
+  if (diff < 86_400_000) {
+    return `${Math.floor(diff / 3_600_000)}h 前`;
+  }
+  return `${Math.floor(diff / 86_400_000)}d 前`;
+}
+
+export function formatEdgeAgeShort(lastMessageAt: number | null, nowMs = Date.now()): string {
+  if (lastMessageAt === null || !Number.isFinite(lastMessageAt) || lastMessageAt <= 0) {
+    return '无消息';
+  }
+  const diff = Math.max(0, nowMs - lastMessageAt);
+  if (diff < 60_000) {
+    return '<1m ago';
+  }
+  if (diff < 3_600_000) {
+    return `${Math.floor(diff / 60_000)}m ago`;
+  }
+  if (diff < 86_400_000) {
+    return `${Math.floor(diff / 3_600_000)}h ago`;
+  }
+  return `${Math.floor(diff / 86_400_000)}d ago`;
+}
+
+export function getCostSourceMeta(costSource?: CostSource): {
+  readonly label: string;
+  readonly detail: string;
+  readonly colorVar: string;
+  readonly bgVar: string;
+} | null {
+  switch (costSource) {
+    case 'native':
+      return {
+        label: '原生账单',
+        detail: '直接采用日志记录的原生美元账单',
+        colorVar: 'var(--status-working)',
+        bgVar: 'var(--status-working-bg)',
+      };
+    case 'models_dev':
+      return {
+        label: 'Models.dev',
+        detail: '基于 Models.dev 原厂目录缓存单价折算的等效成本',
+        colorVar: 'var(--accent-primary)',
+        bgVar: 'var(--accent-subtle)',
+      };
+    case 'fallback':
+      return {
+        label: '离线兜底',
+        detail: '基于内置原厂离线兜底单价表折算的等效成本',
+        colorVar: 'var(--text-secondary)',
+        bgVar: 'var(--bg-surface-subtle)',
+      };
+    case 'local_free':
+      return {
+        label: '本地免费',
+        detail: '本地推理引擎，无外部 API 计费',
+        colorVar: 'var(--status-idle)',
+        bgVar: 'var(--status-idle-bg)',
+      };
+    case 'unknown':
+      return {
+        label: '定价未知',
+        detail: '未匹配到目录或兜底单价，成本暂计为 $0.00',
+        colorVar: 'var(--status-waiting)',
+        bgVar: 'var(--status-waiting-bg)',
+      };
+    case undefined:
+      return null;
+    default: {
+      const exhaustive: never = costSource;
+      return exhaustive;
+    }
+  }
 }
 
 export function getBotStatusMeta(status: BotRuntimeStatus): {
@@ -179,7 +260,7 @@ export function getWakeDecisionMeta(decision: WakeDecision): {
     case 'unlisted':
       return { label: 'unlisted 非白名单略去正文', colorVar: 'var(--text-muted)', bgVar: 'var(--bg-surface-subtle)', italic: true };
     case 'self':
-      return { label: 'self 自身发送', colorVar: 'var(--edge-interbot)', bgVar: 'var(--accent-subtle)' };
+      return { label: 'self 自身发送', colorVar: 'var(--edge-mention-active)', bgVar: 'var(--edge-mention-bg)' };
     case null:
       return { label: 'pending 待判定', colorVar: 'var(--status-waiting)', bgVar: 'var(--status-waiting-bg)' };
     default: {
@@ -219,22 +300,58 @@ export function getSubagentStatusMeta(status: SubagentStatus): {
   readonly label: string;
   readonly colorVar: string;
   readonly bgVar: string;
+  readonly active: boolean;
 } {
   switch (status) {
     case 'running':
-      return { label: '运行中', colorVar: 'var(--status-working)', bgVar: 'var(--status-working-bg)' };
+      return {
+        label: '运行中',
+        colorVar: 'var(--status-working)',
+        bgVar: 'var(--status-working-bg)',
+        active: true,
+      };
     case 'waiting':
-      return { label: '等待中', colorVar: 'var(--status-waiting)', bgVar: 'var(--status-waiting-bg)' };
+      return {
+        label: '等待下级',
+        colorVar: 'var(--status-waiting)',
+        bgVar: 'var(--status-waiting-bg)',
+        active: true,
+      };
     case 'sleeping':
-      return { label: '休眠', colorVar: 'var(--status-restarting)', bgVar: 'var(--status-restarting-bg)' };
+      return {
+        label: '退避休眠',
+        colorVar: 'var(--status-restarting)',
+        bgVar: 'var(--status-restarting-bg)',
+        active: true,
+      };
     case 'completed':
-      return { label: '已完成', colorVar: 'var(--status-idle)', bgVar: 'var(--status-idle-bg)' };
+      return {
+        label: '已完成',
+        colorVar: 'var(--status-working)',
+        bgVar: 'var(--status-working-bg)',
+        active: false,
+      };
     case 'failed':
-      return { label: '失败', colorVar: 'var(--status-error)', bgVar: 'var(--status-error-bg)' };
+      return {
+        label: '失败',
+        colorVar: 'var(--status-error)',
+        bgVar: 'var(--status-error-bg)',
+        active: false,
+      };
     case 'aborted':
-      return { label: '已中止', colorVar: 'var(--status-waiting)', bgVar: 'var(--status-waiting-bg)' };
+      return {
+        label: '已中止',
+        colorVar: 'var(--status-waiting)',
+        bgVar: 'var(--status-waiting-bg)',
+        active: false,
+      };
     case 'stopped':
-      return { label: '已停止', colorVar: 'var(--status-offline)', bgVar: 'var(--status-offline-bg)' };
+      return {
+        label: '已停止',
+        colorVar: 'var(--status-idle)',
+        bgVar: 'var(--status-idle-bg)',
+        active: false,
+      };
     default: {
       const exhaustive: never = status;
       return exhaustive;

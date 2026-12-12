@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   BackgroundVariant,
-  MarkerType,
   MiniMap,
   ReactFlow,
   ReactFlowProvider,
@@ -18,11 +17,13 @@ import type {
   BotRuntimeStatus,
   Channel,
   ChannelPlatform,
+  EdgeRecencyTier,
   Host,
   ThemeMode,
   TopologyEdge,
   TopologyFilters,
 } from '../../types/pots';
+import { computeEdgeBadgePlacements } from '../../utils/edgeBadgeLayout';
 import {
   BOT_CARD_HEIGHT,
   BOT_CARD_WIDTH,
@@ -99,6 +100,13 @@ const STATUS_OPTIONS: readonly { readonly value: BotRuntimeStatus | 'all'; reado
   { value: 'offline', label: '离线' },
 ];
 
+const RECENCY_Z_BOOST: Readonly<Record<EdgeRecencyTier, number>> = {
+  active: 6,
+  recent: 4,
+  dormant: 2,
+  idle: 0,
+};
+
 function isChannelFilterValue(value: string): value is ChannelPlatform | 'all' {
   return CHANNEL_FILTER_OPTIONS.some((opt) => opt.value === value);
 }
@@ -139,7 +147,7 @@ function getSafeFitPadding(showMiniMap: boolean, isSplitCanvas: boolean): SafeFi
   return {
     top: isSplitCanvas ? '88px' : '64px',
     right: '24px',
-    bottom: showMiniMap ? '168px' : '56px',
+    bottom: showMiniMap ? '168px' : '62px',
     left: '24px',
   };
 }
@@ -154,12 +162,13 @@ interface EdgePortRoute {
 function resolveInterBotRouting(
   src: BotLayoutPosition | undefined,
   tgt: BotLayoutPosition | undefined,
+  laneOffsetPx: number,
 ): EdgePortRoute {
   if (!src || !tgt) {
     return {
       sourceHandle: 'source-right',
       targetHandle: 'target-left',
-      stepOffset: 16,
+      stepOffset: 16 + laneOffsetPx,
       stepPosition: 0.5,
     };
   }
@@ -171,22 +180,52 @@ function resolveInterBotRouting(
     if (rowDiff === 0) {
       if (Math.abs(tgt.col - src.col) > 1) {
         return src.row === 0
-          ? { sourceHandle: 'source-top', targetHandle: 'target-top', stepOffset: 12, stepPosition: 0.5 }
-          : { sourceHandle: 'source-bottom', targetHandle: 'target-bottom', stepOffset: 12, stepPosition: 0.5 };
+          ? {
+              sourceHandle: 'source-top',
+              targetHandle: 'target-top',
+              stepOffset: 12 + laneOffsetPx,
+              stepPosition: 0.5,
+            }
+          : {
+              sourceHandle: 'source-bottom',
+              targetHandle: 'target-bottom',
+              stepOffset: 12 + laneOffsetPx,
+              stepPosition: 0.5,
+            };
       }
       return src.col < tgt.col
-        ? { sourceHandle: 'source-right', targetHandle: 'target-left', stepOffset: 14, stepPosition: 0.5 }
-        : { sourceHandle: 'source-left', targetHandle: 'target-right', stepOffset: 14, stepPosition: 0.5 };
+        ? {
+            sourceHandle: 'source-right',
+            targetHandle: 'target-left',
+            stepOffset: 14 + laneOffsetPx,
+            stepPosition: 0.5,
+          }
+        : {
+            sourceHandle: 'source-left',
+            targetHandle: 'target-right',
+            stepOffset: 14 + laneOffsetPx,
+            stepPosition: 0.5,
+          };
     }
 
     if (src.col === tgt.col) {
       if (absRowDiff === 1) {
         return rowDiff > 0
-          ? { sourceHandle: 'source-bottom', targetHandle: 'target-top', stepOffset: 10, stepPosition: 0.5 }
-          : { sourceHandle: 'source-top', targetHandle: 'target-bottom', stepOffset: 10, stepPosition: 0.5 };
+          ? {
+              sourceHandle: 'source-bottom',
+              targetHandle: 'target-top',
+              stepOffset: 10 + laneOffsetPx,
+              stepPosition: 0.5,
+            }
+          : {
+              sourceHandle: 'source-top',
+              targetHandle: 'target-bottom',
+              stepOffset: 10 + laneOffsetPx,
+              stepPosition: 0.5,
+            };
       }
 
-      const dualTrackOffset = 16 + Math.min(2, absRowDiff - 2) * 12;
+      const dualTrackOffset = 16 + Math.min(2, absRowDiff - 2) * 12 + laneOffsetPx;
       return src.col === 0
         ? { sourceHandle: 'source-left', targetHandle: 'target-left', stepOffset: dualTrackOffset, stepPosition: 0.5 }
         : { sourceHandle: 'source-right', targetHandle: 'target-right', stepOffset: dualTrackOffset, stepPosition: 0.5 };
@@ -197,24 +236,58 @@ function resolveInterBotRouting(
       ? {
           sourceHandle: 'source-left',
           targetHandle: 'target-right',
-          stepOffset: 14,
+          stepOffset: 14 + laneOffsetPx,
           stepPosition: corridorStepPos,
         }
       : {
           sourceHandle: 'source-right',
           targetHandle: 'target-left',
-          stepOffset: 14,
+          stepOffset: 14 + laneOffsetPx,
           stepPosition: corridorStepPos,
         };
   }
 
   if (src.hostColIndex === tgt.hostColIndex && src.hostRowIndex !== tgt.hostRowIndex) {
-    return { sourceHandle: 'source-right', targetHandle: 'target-right', stepOffset: 24, stepPosition: 0.5 };
+    return {
+      sourceHandle: 'source-right',
+      targetHandle: 'target-right',
+      stepOffset: 24 + laneOffsetPx,
+      stepPosition: 0.5,
+    };
   }
 
   return src.hostColIndex <= tgt.hostColIndex
-    ? { sourceHandle: 'source-right', targetHandle: 'target-left', stepOffset: 20, stepPosition: 0.5 }
-    : { sourceHandle: 'source-left', targetHandle: 'target-right', stepOffset: 20, stepPosition: 0.5 };
+    ? {
+        sourceHandle: 'source-right',
+        targetHandle: 'target-left',
+        stepOffset: 20 + laneOffsetPx,
+        stepPosition: 0.5,
+      }
+    : {
+        sourceHandle: 'source-left',
+        targetHandle: 'target-right',
+        stepOffset: 20 + laneOffsetPx,
+        stepPosition: 0.5,
+      };
+}
+
+function resolveEdgeMarkerId(edge: TopologyEdge): string {
+  if (edge.hasError) {
+    return 'pots-arrow-error';
+  }
+  if (edge.kind === 'bot-to-bot') {
+    if (edge.interactionMode === 'pots-wake' || edge.interactionMode === 'pots-chat-relay') {
+      return 'pots-arrow-wake';
+    }
+    return 'pots-arrow-mention';
+  }
+  if (edge.recencyTier === 'active') {
+    return 'pots-arrow-channel-active';
+  }
+  if (edge.recencyTier === 'recent') {
+    return 'pots-arrow-channel-recent';
+  }
+  return 'pots-arrow-channel-dormant';
 }
 
 function TopologyCanvasInner({
@@ -245,8 +318,19 @@ function TopologyCanvasInner({
   const [showMiniMap, setShowMiniMap] = useState(false);
   const [zoomPercent, setZoomPercent] = useState(100);
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
-  const [hoveredNode, setHoveredNode] = useState<{ readonly kind: 'bot' | 'channel'; readonly id: string } | null>(null);
+  const [hoveredNode, setHoveredNode] = useState<{
+    readonly kind: 'bot' | 'channel';
+    readonly id: string;
+  } | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const prevShowMiniMapRef = useRef(showMiniMap);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const layout = useMemo(
     () => computeTopologyLayout(hosts, bots, channels, edges),
@@ -299,7 +383,8 @@ function TopologyCanvasInner({
       const hostOk = filters.hostId === 'all' || bot.hostId === filters.hostId;
       const statusOk = filters.status === 'all' || bot.status === filters.status;
       const channelOk =
-        filters.channelPlatform === 'all' || bot.channels.some((c) => c.type === filters.channelPlatform);
+        filters.channelPlatform === 'all' ||
+        bot.channels.some((c) => c.type === filters.channelPlatform);
       if (hostOk && statusOk && channelOk) {
         botSet.add(bot.id);
       }
@@ -307,7 +392,8 @@ function TopologyCanvasInner({
 
     for (const edge of edges) {
       if (edge.kind === 'channel-to-bot') {
-        const platOk = filters.channelPlatform === 'all' || edge.channelPlatform === filters.channelPlatform;
+        const platOk =
+          filters.channelPlatform === 'all' || edge.channelPlatform === filters.channelPlatform;
         if (platOk && botSet.has(edge.targetId)) {
           edgeSet.add(edge.id);
           channelSet.add(edge.sourceId);
@@ -374,11 +460,11 @@ function TopologyCanvasInner({
       if (!matchedEdgeIds.has(edge.id)) continue;
       if (edge.kind === 'channel-to-bot') {
         channelEdges += 1;
-        channelMessages += edge.messages24h;
+        channelMessages += edge.messageCount24h;
         channelWakes += edge.wakes24h;
       } else {
         interBotEdges += 1;
-        interBotMessages += edge.messages24h;
+        interBotMessages += edge.messageCount24h;
       }
     }
 
@@ -529,16 +615,40 @@ function TopologyCanvasInner({
     });
   }, [derivedNodes, setFlowNodes]);
 
+  const nodeDisplayLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const ch of channels) {
+      map.set(ch.id, ch.displayName);
+    }
+    for (const bot of bots) {
+      map.set(bot.id, bot.name);
+    }
+    return map;
+  }, [bots, channels]);
+
   const flowEdges = useMemo<TopologyFlowEdge[]>(() => {
     const visibleEdges = edges.filter((edge) => {
       if (edge.kind === 'channel-to-bot' && !filters.showChannelEdges) return false;
       if (edge.kind === 'bot-to-bot' && !filters.showInterBotEdges) return false;
-      if (filters.hideZeroTrafficEdges && edge.messages24h === 0) return false;
+      if (
+        filters.hideZeroTrafficEdges &&
+        (edge.recencyTier === 'idle' || (edge.messageCount24h === 0 && edge.messages24h === 0))
+      ) {
+        return false;
+      }
       return true;
     });
 
-    const arrowErrorColor = theme === 'dark' ? '#F87171' : '#DC2626';
-    const arrowInterBotColor = theme === 'dark' ? '#A78BFA' : '#7C3AED';
+    const isBadgeFocusActive = isFocusMode || Boolean(hoveredNode);
+    const activeFocusedEdgeIds = isFocusMode ? matchedEdgeIds : previewEdgeIds;
+    const badgePlacements = computeEdgeBadgePlacements({
+      edges: visibleEdges,
+      layout,
+      nowMs,
+      isFocusActive: isBadgeFocusActive,
+      focusedEdgeIds: activeFocusedEdgeIds,
+      hoveredEdgeId,
+    });
 
     const channelRankMap = new Map<string, number>();
     let channelRankCursor = 0;
@@ -565,6 +675,19 @@ function TopologyCanvasInner({
         ? Math.round((col0Hosts[0].y + col0Hosts[0].height + col0Hosts[1].y) / 2)
         : 12;
 
+    const parallelInterBotCount = new Map<string, number>();
+    const parallelInterBotIndex = new Map<string, number>();
+    for (const edge of visibleEdges) {
+      if (edge.kind !== 'bot-to-bot') continue;
+      const pairKey =
+        edge.sourceId <= edge.targetId
+          ? `${edge.sourceId}|${edge.targetId}`
+          : `${edge.targetId}|${edge.sourceId}`;
+      const idx = parallelInterBotCount.get(pairKey) ?? 0;
+      parallelInterBotIndex.set(edge.id, idx);
+      parallelInterBotCount.set(pairKey, idx + 1);
+    }
+
     return visibleEdges.map((edge) => {
       const isHighlighted = isFocusMode && matchedEdgeIds.has(edge.id);
       const isPreviewHighlighted = !isFocusMode && previewEdgeIds.has(edge.id);
@@ -572,10 +695,24 @@ function TopologyCanvasInner({
       const isHovered = hoveredEdgeId === edge.id;
       const isInterBot = edge.kind === 'bot-to-bot';
 
+      let parallelOffset = 0;
+      if (isInterBot) {
+        const pairKey =
+          edge.sourceId <= edge.targetId
+            ? `${edge.sourceId}|${edge.targetId}`
+            : `${edge.targetId}|${edge.sourceId}`;
+        const totalOnPair = parallelInterBotCount.get(pairKey) ?? 1;
+        const idxOnPair = parallelInterBotIndex.get(edge.id) ?? 0;
+        if (totalOnPair > 1) {
+          parallelOffset = (idxOnPair - (totalOnPair - 1) / 2) * 6;
+        }
+      }
+
       const route: EdgePortRoute = isInterBot
         ? resolveInterBotRouting(
             layout.botRelativePositions.get(edge.sourceId),
             layout.botRelativePositions.get(edge.targetId),
+            parallelOffset,
           )
         : {
             sourceHandle: 'right',
@@ -631,6 +768,16 @@ function TopologyCanvasInner({
         }
       }
 
+      const zIndex = isHovered
+        ? 40
+        : isPreviewHighlighted
+          ? 28
+          : isHighlighted
+            ? 22
+            : (edge.hasError ? 12 : 0) + RECENCY_Z_BOOST[edge.recencyTier] + (isInterBot ? 1 : 0);
+
+      const markerId = resolveEdgeMarkerId(edge);
+
       return {
         id: edge.id,
         type: 'topologyEdge',
@@ -638,18 +785,14 @@ function TopologyCanvasInner({
         target: edge.targetId,
         sourceHandle: route.sourceHandle,
         targetHandle: route.targetHandle,
-        zIndex: isHovered ? 25 : isPreviewHighlighted ? 18 : isHighlighted ? 14 : isInterBot ? 2 : 1,
-        markerEnd: isInterBot
-          ? {
-              type: MarkerType.ArrowClosed,
-              width: 13,
-              height: 13,
-              color: edge.hasError ? arrowErrorColor : arrowInterBotColor,
-            }
-          : undefined,
+        zIndex,
+        markerEnd: markerId,
         data: {
           topologyEdge: edge,
           theme,
+          nowMs,
+          sourceLabel: nodeDisplayLabelById.get(edge.sourceId) ?? edge.sourceId,
+          targetLabel: nodeDisplayLabelById.get(edge.targetId) ?? edge.targetId,
           isFocusMode,
           highlighted: isHighlighted,
           previewHighlighted: isPreviewHighlighted,
@@ -658,10 +801,26 @@ function TopologyCanvasInner({
           stepOffset: route.stepOffset,
           stepPosition: route.stepPosition,
           channelCorridor,
+          badgePlacement: badgePlacements.get(edge.id),
+          onHoverEdge: setHoveredEdgeId,
+          onSelectEdge,
         },
       };
     });
-  }, [edges, filters, hoveredEdgeId, isFocusMode, layout, matchedEdgeIds, previewEdgeIds, theme]);
+  }, [
+    edges,
+    filters,
+    hoveredEdgeId,
+    hoveredNode,
+    isFocusMode,
+    layout,
+    matchedEdgeIds,
+    nodeDisplayLabelById,
+    nowMs,
+    onSelectEdge,
+    previewEdgeIds,
+    theme,
+  ]);
 
   const initialFitPadding = useMemo(
     () => getSafeFitPadding(showMiniMap, hasRightPanel),
@@ -695,7 +854,7 @@ function TopologyCanvasInner({
             padding: {
               top: hasRightPanel ? '92px' : '68px',
               right: '36px',
-              bottom: showMiniMap ? '172px' : '84px',
+              bottom: showMiniMap ? '172px' : '90px',
               left: '36px',
             },
             maxZoom: 0.95,
@@ -714,7 +873,7 @@ function TopologyCanvasInner({
             padding: {
               top: hasRightPanel ? '92px' : '68px',
               right: '36px',
-              bottom: showMiniMap ? '172px' : '84px',
+              bottom: showMiniMap ? '172px' : '90px',
               left: '36px',
             },
             maxZoom: 0.95,
@@ -815,6 +974,24 @@ function TopologyCanvasInner({
     () => new Map(bots.map((b) => [b.id, b.status])),
     [bots],
   );
+
+  const markerColors = theme === 'dark'
+    ? {
+        channelActive: '#38BDF8',
+        channelRecent: '#60A5FA',
+        channelDormant: '#64748B',
+        mention: '#A78BFA',
+        wake: '#2DD4BF',
+        error: '#F87171',
+      }
+    : {
+        channelActive: '#0284C7',
+        channelRecent: '#2563EB',
+        channelDormant: '#64748B',
+        mention: '#7C3AED',
+        wake: '#0D9488',
+        error: '#DC2626',
+      };
 
   return (
     <div className="relative flex-1 h-full min-w-0 overflow-hidden" style={{ backgroundColor: 'var(--bg-app)' }}>
@@ -986,6 +1163,104 @@ function TopologyCanvasInner({
         fitViewOptions={{ padding: initialFitPadding }}
         proOptions={{ hideAttribution: true }}
       >
+        <svg className="absolute w-0 h-0 overflow-hidden pointer-events-none" aria-hidden="true">
+          <defs>
+            <marker
+              id="pots-arrow-channel-active"
+              viewBox="0 0 8 8"
+              refX="6.5"
+              refY="4"
+              markerWidth="6"
+              markerHeight="6"
+              markerUnits="userSpaceOnUse"
+              orient="auto-start-reverse"
+            >
+              <path
+                d="M 1.5 1.5 L 6.5 4 L 1.5 6.5"
+                fill="none"
+                stroke={markerColors.channelActive}
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </marker>
+            <marker
+              id="pots-arrow-channel-recent"
+              viewBox="0 0 8 8"
+              refX="6.5"
+              refY="4"
+              markerWidth="6"
+              markerHeight="6"
+              markerUnits="userSpaceOnUse"
+              orient="auto-start-reverse"
+            >
+              <path
+                d="M 1.5 1.5 L 6.5 4 L 1.5 6.5"
+                fill="none"
+                stroke={markerColors.channelRecent}
+                strokeWidth="1.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </marker>
+            <marker
+              id="pots-arrow-channel-dormant"
+              viewBox="0 0 8 8"
+              refX="6.5"
+              refY="4"
+              markerWidth="6"
+              markerHeight="6"
+              markerUnits="userSpaceOnUse"
+              orient="auto-start-reverse"
+            >
+              <path
+                d="M 1.5 1.5 L 6.5 4 L 1.5 6.5"
+                fill="none"
+                stroke={markerColors.channelDormant}
+                strokeWidth="1.25"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </marker>
+            <marker
+              id="pots-arrow-mention"
+              viewBox="0 0 10 10"
+              refX="8.5"
+              refY="5"
+              markerWidth="7"
+              markerHeight="7"
+              markerUnits="userSpaceOnUse"
+              orient="auto-start-reverse"
+            >
+              <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill={markerColors.mention} />
+            </marker>
+            <marker
+              id="pots-arrow-wake"
+              viewBox="0 0 10 10"
+              refX="8.5"
+              refY="5"
+              markerWidth="7"
+              markerHeight="7"
+              markerUnits="userSpaceOnUse"
+              orient="auto-start-reverse"
+            >
+              <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill={markerColors.wake} />
+            </marker>
+            <marker
+              id="pots-arrow-error"
+              viewBox="0 0 10 10"
+              refX="8.5"
+              refY="5"
+              markerWidth="7"
+              markerHeight="7"
+              markerUnits="userSpaceOnUse"
+              orient="auto-start-reverse"
+            >
+              <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill={markerColors.error} />
+            </marker>
+          </defs>
+        </svg>
+
         <Background
           variant={BackgroundVariant.Dots}
           gap={20}
@@ -1031,7 +1306,7 @@ function TopologyCanvasInner({
 
       {focusLinkSummary && (
         <div
-          className="absolute bottom-[46px] left-3 z-10 h-[28px] inline-flex items-center gap-2 rounded-lg px-2.5 text-[11px] font-mono-tech ellipsis-line"
+          className="absolute bottom-[50px] left-3 z-10 h-[28px] inline-flex items-center gap-2 rounded-lg px-2.5 text-[11px] font-mono-tech ellipsis-line"
           style={{
             maxWidth: showMiniMap ? 'calc(100% - 184px)' : 'calc(100% - 24px)',
             backgroundColor: 'var(--bg-surface)',
@@ -1045,12 +1320,13 @@ function TopologyCanvasInner({
             关联链路
           </span>
           <span className="shrink-0">
-            {focusLinkSummary.channelEdges} 外部频道 ({focusLinkSummary.channelMessages} msg / {focusLinkSummary.channelWakes} 唤醒)
+            {focusLinkSummary.channelEdges} 外部频道 ({focusLinkSummary.channelMessages} msg /{' '}
+            {focusLinkSummary.channelWakes} 唤醒)
           </span>
           {focusLinkSummary.interBotEdges > 0 && (
             <>
               <span style={{ color: 'var(--border-default)' }}>·</span>
-              <span className="shrink-0" style={{ color: 'var(--edge-interbot)' }}>
+              <span className="shrink-0" style={{ color: 'var(--edge-mention-active)' }}>
                 {focusLinkSummary.interBotEdges} 跨 Bot 协作 ({focusLinkSummary.interBotMessages} 次)
               </span>
             </>
@@ -1062,32 +1338,76 @@ function TopologyCanvasInner({
       )}
 
       <div
-        className="absolute bottom-3 left-3 z-10 hidden sm:flex items-center gap-3 rounded-lg px-2.5 py-1.5 text-[11px]"
+        data-topology-legend="true"
+        className="absolute bottom-3 left-3 z-10 hidden sm:flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[10px] whitespace-nowrap overflow-hidden"
         style={{
+          maxWidth: hasRightPanel ? 'calc(100% - 220px)' : 'calc(100% - 240px)',
           backgroundColor: 'var(--bg-surface)',
           border: '1px solid var(--border-subtle)',
           color: 'var(--text-secondary)',
           boxShadow: 'var(--shadow-sm)',
         }}
       >
-        <span className="inline-flex items-center gap-1.5">
-          <span className="w-4 h-0.5 inline-block" style={{ backgroundColor: 'var(--edge-channel)' }} />
-          外部频道流
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span
-            className="w-4 h-0 border-t-2 border-dashed inline-block"
-            style={{ borderColor: 'var(--edge-interbot)' }}
-          />
-          跨 Bot 协作
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span
-            className="w-4 h-0 border-t-2 border-dashed inline-block"
-            style={{ borderColor: 'var(--edge-error)' }}
-          />
-          异常告警边
-        </span>
+        <div className="inline-flex items-center gap-2 shrink-0">
+          <span className="inline-flex items-center gap-1" title="外部频道消息流">
+            <svg width="18" height="10" viewBox="0 0 18 10" aria-hidden="true">
+              <line x1="1" y1="5" x2="15" y2="5" stroke="var(--edge-channel-active)" strokeWidth="2" />
+              <path d="M 11.5 2.2 L 15.5 5 L 11.5 7.8" fill="none" stroke="var(--edge-channel-active)" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            频道消息
+          </span>
+          <span className="inline-flex items-center gap-1" title="跨 Bot 共享频道 @mention 协作">
+            <svg width="18" height="10" viewBox="0 0 18 10" aria-hidden="true">
+              <line x1="1" y1="5" x2="13" y2="5" stroke="var(--edge-mention-active)" strokeWidth="2" />
+              <path d="M 11 2 L 17 5 L 11 8 z" fill="var(--edge-mention-active)" />
+            </svg>
+            <span className="font-mono-tech font-semibold" style={{ color: 'var(--edge-mention-active)' }}>@</span>
+            跨 Bot 提及
+          </span>
+          <span className="hidden lg:inline-flex items-center gap-1" title="pots wake / pots chat 跨 Bot 唤醒">
+            <svg width="18" height="10" viewBox="0 0 18 10" aria-hidden="true">
+              <line x1="1" y1="5" x2="13" y2="5" stroke="var(--edge-wake-active)" strokeWidth="2" />
+              <path d="M 11 2 L 17 5 L 11 8 z" fill="var(--edge-wake-active)" />
+            </svg>
+            pots wake
+          </span>
+          <span className="hidden xl:inline-flex items-center gap-1" title="断连或异常告警边">
+            <svg width="16" height="10" viewBox="0 0 16 10" aria-hidden="true">
+              <line x1="1" y1="5" x2="15" y2="5" stroke="var(--edge-error)" strokeWidth="2" />
+            </svg>
+            异常
+          </span>
+        </div>
+
+        <span className="h-3.5 w-px shrink-0" style={{ backgroundColor: 'var(--border-default)' }} />
+
+        <div className="inline-flex items-center gap-2 shrink-0">
+          <span className="inline-flex items-center gap-1" title="近 1 小时内有消息，连续实线叠加流光脉冲">
+            <svg width="18" height="10" viewBox="0 0 18 10" aria-hidden="true">
+              <line x1="1" y1="5" x2="17" y2="5" stroke="var(--edge-channel-active)" strokeWidth="2.2" />
+              <circle cx="10" cy="5" r="2.2" fill="var(--edge-channel-active)" />
+            </svg>
+            &le;1h 活跃
+          </span>
+          <span className="inline-flex items-center gap-1" title="1~24 小时内有消息，静态连续实线">
+            <svg width="16" height="10" viewBox="0 0 16 10" aria-hidden="true">
+              <line x1="1" y1="5" x2="15" y2="5" stroke="var(--edge-channel-recent)" strokeWidth="1.5" opacity="0.72" />
+            </svg>
+            1~24h 近期
+          </span>
+          <span className="inline-flex items-center gap-1" title="超过 24 小时沉寂，柔和虚线">
+            <svg width="16" height="10" viewBox="0 0 16 10" aria-hidden="true">
+              <line x1="1" y1="5" x2="15" y2="5" stroke="var(--edge-channel-dormant)" strokeWidth="1.2" strokeDasharray="4 3" opacity="0.65" />
+            </svg>
+            &gt;24h 沉寂
+          </span>
+          <span className="hidden lg:inline-flex items-center gap-1" title="仅存在配置绑定、暂无历史消息">
+            <svg width="16" height="10" viewBox="0 0 16 10" aria-hidden="true">
+              <line x1="1" y1="5" x2="15" y2="5" stroke="var(--edge-channel-dormant)" strokeWidth="1.1" strokeDasharray="2 4" opacity="0.5" />
+            </svg>
+            无消息
+          </span>
+        </div>
       </div>
 
       <div

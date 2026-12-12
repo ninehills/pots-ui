@@ -7,44 +7,44 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?logo=typescript)](tsconfig.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-`pots-ui` 是面向 [Pots（`pi-durable-bot`）](https://github.com/Crokily/pi-durable-bot) 的 Electron 桌面端多主机多 Bot 可观测性与受限宿主运维控制台。应用以只读方式扫描本机 `$POTS_HOME` 与 SSH 远端主机，可视化展示展开式频道拓扑与跨 Bot 协作链路，提供主会话深度检视、多级子 Agent 树下钻与 `gw_spans` 执行追踪，并在不修改 Bot 配置文件、不读取密钥明文的前提下提供受限重启能力。
+`pots-ui` 是面向 [Pots（`pi-durable-bot`）](https://github.com/Crokily/pi-durable-bot) 的 Electron 桌面端多主机多 Bot 可观测性与受限宿主运维控制台。应用以只读方式直连扫描本机 `$POTS_HOME` 与 SSH 远端主机，提供活跃度分级的多主机展开式频道拓扑、主会话深度检视、7 态多级子 Agent 树下钻、7 日 `gw_spans` 服务端分页追踪及 `Models.dev` 等效模型费用分析，并在不修改 Bot 配置文件、不读取密钥明文的前提下提供受限重启能力。
 
 ---
 
 ## 界面展示
 
 ### 多主机展开式频道拓扑（亮色主题）
-左侧按平台分组展开具名外部频道端点（Discord、Slack、Feishu、Telegram、WeChat、Email），右侧按主机栈排布 Bot 节点，采用正交圆角走廊路由避让卡片，并在顶栏提供按状态筛选的健康计数胶囊。
+左侧按平台分组展开具名外部频道端点（Discord、Slack、Feishu、Telegram、WeChat、Email），右侧按主机栈排布 Bot 节点。连线将「时间活跃度（`<=1h` 实线流光、`1~24h` 静态实线、`>24h` 沉寂虚线、`无消息` 极淡点虚线）」与「途径类型（频道消息青蓝、跨 Bot `@mention` 靛紫实心箭头、`pots wake` 青绿、异常告警红）」正交解耦，并在走廊空白区展示零遮挡相对时间胶囊。
 
 ![多主机拓扑亮色主题](docs/images/topology-light.png)
 
 ### 多主机拓扑（暗色主题）
-基于统一语义色板实现的暗色主题，支持亮暗即时切换与后台无打断增量刷新。
+基于统一语义色板实现的暗色主题，配备双分区紧凑图例、亮暗即时切换与后台无打断增量刷新。
 
 ![多主机拓扑暗色主题](docs/images/topology-dark.png)
 
 ### 实时 Session 与多级子 Agent 树
-集中展示上下文窗口水位、当前页 Prompt Cache 命中率、活跃与历史多级子 Agent 任务树（`pi_tasks` / `bot.children`）、待触发定时器（`bot_timers`）、定时例程（`bot_routines`）及近期唤醒队列。
+集中展示上下文窗口水位、当前页 Prompt Cache 命中率与等效费用、活跃与历史 7 态多级子 Agent 任务树（`running`、`waiting`、`sleeping`、`completed`、`failed`、`aborted`、`stopped` 及最后活动相对时间）、待触发定时器（`bot_timers`）、定时例程（`bot_routines`）及近期唤醒队列。
 
 ![实时 Session 与子 Agent 树](docs/images/live-session-subagents.png)
 
-### 子 Agent 独立会话下钻与执行追踪
-支持点击任意活跃或历史子 Agent 查看祖先路径面包屑、完整任务指令（`brief`）、返回结果或红色错误栈、独立 `pi_entries` 会话流以及关联 `gw_spans` 瀑布图。
+### 子 Agent 独立会话下钻与 7 日分页执行追踪
+支持点击任意活跃或历史子 Agent 查看祖先路径面包屑、完整任务指令（`brief`）、返回结果或红色错误栈、独立 `pi_entries` 会话流以及关联 `gw_spans` 瀑布图；主追踪视图支持 7 日 `gw_spans` 服务端两阶段分页（默认每页 20 条）、按原因/仅看错误/关键词检索以及跨 Bot 跨页精准定位。
 
 ![子 Agent 下钻与追踪](docs/images/subagent-drilldown-trace.png)
 
 ### 主会话历史与双源工具调用明细
-按 `Turn Page`（`pi.reset`）切分历史分页并展示 `notes.md` 交接说明与 `pi_submissions` 五态队列；支持 6 项角色筛选与关键词检索，统一呈现 `pi-tool` 与 `[agy]` 原生工具的格式化 JSON 入参、可展开长输出、退出码、耗时及单步 Token 分项。
+按 `Turn Page`（`pi.reset`）切分历史分页并展示 `notes.md` 交接说明与 `pi_submissions` 五态队列；支持 6 项角色筛选与关键词检索，统一呈现 `pi-tool` 与 `[agy]` 原生工具的格式化 JSON 入参、可展开长输出、退出码、耗时及单步 Token 分项与等效费用。
 
 ![主会话历史与工具调用](docs/images/conversation-history-tools.png)
 
-### Tokens 消耗与 Prompt Cache 效率分析
-支持单 Bot 与全局集群双视角切换，按 `24h`、`7d`、`30d` 统计未缓存输入、缓存读取、缓存写入、输出 Tokens、等效成本及低缓存命中异常请求。
+### Tokens 消耗、Prompt Cache 与 Models.dev 费用分析
+支持单 Bot 与全局集群双视角切换，基于各主机真实 SQLite 聚合与 `Models.dev` 动态目录缓存/离线兜底单价表，按 `24h`、`7d`、`30d` 统计未缓存输入、缓存读取、缓存写入、输出 Tokens、等效成本与计费口径及低缓存命中异常请求。
 
 ![Tokens 消耗与缓存分析](docs/images/tokens-analytics.png)
 
-### 主机管理、数据源切换与 SSH 零插件探测
-支持在真实集群与 100% 脱敏演示模式之间一键切换、管理多个本机 `$POTS_HOME` 扫描路径、递归解析 `~/.ssh/config`（含 `Include`）并执行 3 步 SSH 连通与环境探测。
+### 主机管理与 SSH 零插件探测
+管理多个本机 `$POTS_HOME` 扫描路径、递归解析 `~/.ssh/config`（含 `Include` 指令）并执行 3 步 SSH 连通与环境探测。
 
 ![SSH 主机管理弹窗](docs/images/ssh-host-manager.png)
 
@@ -53,10 +53,11 @@
 ## 核心特性与权限边界
 
 ### 核心能力
-- **真实数据优先与内置演示模式**：桌面端启动默认进入 `real` 模式，自动扫描本机 `~/.pots` 与已配置 SSH 主机；本机未发现有效 Bot 时呈现结构化空态引导，提供「重新扫描本机」「配置路径 / 添加 SSH 主机」与一键进入完全隔离的只读演示模式（Demo Mode）。
-- **展开式多主机拓扑画布**：直观呈现具名频道端点、多机 Gateway 状态、Bot 运行态徽章及有向跨 Bot 协作连线（`shared-channel-mention`、`pots-wake`、`pots-chat-relay`），支持悬停关联预览与聚焦降噪。
-- **主会话深度检视器**：按 `pi.reset` 自动切分 `Turn Page` 分页，展示 `handoffNote`、历史与实时 `notes.md` 以及 `pi_submissions` 队列状态（`queued`、`running`、`completed`、`failed`、`aborted`），支持思考全文与工具入参/输出一键复制。
-- **多级子 Agent 树与独立下钻**：重放 `pi_documents` / `pi_document_revisions` 的 7 类 Chord Delta 增量帧还原 `bot.children` 嵌套树，联合 `pi_conversations`、`pi_tasks`、`pi_entries` 与 `gw_spans` 实现任意层级子 Agent 的独立会话与链路追踪。
+- **开箱直连真实集群**：启动后直接以只读方式扫描本机配置的 `$POTS_HOME`（默认 `~/.pots`）与已持久化 SSH 远端主机；本机尚未部署 Bot 且未配置 SSH 主机时，展示结构化首次接入向导，提供路径探测状态、`pots init` / `pots start` 指引以及重新扫描与主机配置入口。
+- **活跃度分级与正交途径拓扑**：彻底解耦连线时间活跃度（`<=1h` 活跃实线流光 / `1~24h` 近期静态实线 / `>24h` 沉寂虚线 / `无消息` 极淡点虚线）与途径类型（外部频道 / 跨 Bot `@mention` / `pots wake` / 异常告警），并通过确定性走廊防遮挡算法排布相对时间胶囊，悬停或聚焦时无损展开单边完整统计。
+- **`Models.dev` 模型定价同步与离线兜底**：主进程后台异步拉取 `Models.dev` 原厂单价并原子缓存至 `<userData>/models-dev-cache.json`（24 小时 TTL、启动零阻塞、失败静默降级至内置离线兜底单价表），自动剥离多级路由前缀与日期/版本变体并计算长上下文阶梯单价，本机与 SSH 远端主机共用统一计费口径。
+- **7 日 `gw_spans` 服务端分页与跨页定位**：在 SQLite 只读事务内按 `trace_id` 两阶段聚合与分页（每页 20 条），提供精确总条数、错误计数、原因分布、仅看错误与关键词过滤，支持从实时面板或跨 Bot 消息流一键跨 Bot / 跨页定位目标 Trace 且零回跳锁死。
+- **主会话深度检视与 7 态子 Agent 状态机**：按 `pi.reset` 自动切分 `Turn Page` 分页，统一解析 `pi-tool` 与 `[agy]` 原生工具调用；重放 `bot.children` 的 7 类 Chord Delta 增量帧并结合 `control.sock /children` 与 `pi_tasks` / `pi_submissions` 持久化证据精确判定 7 态状态与最后活动时间。
 - **只读配置与消息事件流**：只读检视 `bot.json`、`bot.json.error`、`AGENTS.md`、`responsibilities.md`、`notes.md`、`MEMORY.md`，以及跨 Bot 协同消息与各频道原始事件唤醒判定（`mention`、`dm`、`relevant`、`judge_no`、`unlisted`、`steer`）。
 
 ### 严格权限边界
@@ -71,9 +72,9 @@
 ## 架构原理
 
 - **本机零原生编译依赖只读 SQLite**：依托 Electron 45 内置 Node.js `>= 24` 标准库 `node:sqlite`（`DatabaseSync`），单次查询均以 `{ readOnly: true, timeout: 3000 }` 打开短生命周期事务快照并在 `finally` 中立即关闭，避免持有 WAL 读帧阻塞 Gateway checkpoint。
-- **零远端插件 SSH 采集协议**：通过 `child_process.spawn` 调用本机 `/usr/bin/ssh` 参数数组（开启 `BatchMode=yes` 并对主机名、用户名、端口与路径执行严格白名单校验，阻断参数注入与路径穿越），通过标准输入向远端 `node >= 24` 传入一次性只读采集脚本，不在远端磁盘写入任何插件或临时文件。
+- **零远端插件 SSH 采集协议**：通过 `child_process.spawn` 调用本机 `/usr/bin/ssh` 参数数组（开启 `BatchMode=yes` 并对主机名、用户名、端口与路径执行严格白名单校验，阻断参数注入与路径穿越），通过标准输入向远端 `node >= 24` 传入一次性只读采集脚本（内联共享定价核并注入最新目录快照），不在远端磁盘写入任何插件或临时文件。
 - **双层 `[secret]` 脱敏机制**：严禁打开 `$POTS_HOME/secrets/` 文件；所有跨进程与远端返回载荷均经过键名正则与高熵凭据模式（`sk-*`、`xox*-*`、`ghp_*`、`AIza*`、`Bearer`、PEM 私钥块）掩码，并将本机主目录前缀规范化为 `~`。
-- **Electron 进程强隔离与生产保护锁**：强制开启 `contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`、严格 CSP 与外部导航拦截；在 `POTS_UI_PROTECT_REAL_HOME=1` 或 `POTS_UI_TEST_MODE=1` 下，主进程边界拦截任何针对本机默认 `~/.pots` 的重启请求并返回 `ERR_PROTECTED_PRODUCTION_HOME`。
+- **Electron 进程强隔离与生产保护锁**：强制开启 `contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`、严格 CSP（渲染进程 `connect-src 'none'`，`Models.dev` 拉取仅在主进程受控执行）与外部导航拦截；在 `POTS_UI_PROTECT_REAL_HOME=1` 或 `POTS_UI_TEST_MODE=1` 下，主进程边界拦截任何针对本机默认 `~/.pots` 的重启请求并返回 `ERR_PROTECTED_PRODUCTION_HOME`。
 
 详细设计文档：
 - 产品需求文档：[`docs/prd/pots-ui-prd.md`](docs/prd/pots-ui-prd.md)
@@ -125,19 +126,22 @@ npm run pack
 
 | 环境变量 | 说明 |
 | :--- | :--- |
-| `POTS_UI_MODE` | 指定启动时的初始数据源模式（`real` 或 `demo`） |
 | `POTS_UI_LOCAL_HOMES` | 覆盖本机扫描的 `$POTS_HOME` 目录列表（支持 JSON 数组或路径分隔符） |
-| `POTS_UI_USER_DATA_DIR` | 覆盖应用配置持久化目录（`pots-ui-config.json`、`ssh-hosts.json`） |
+| `POTS_UI_USER_DATA_DIR` | 覆盖配置与定价缓存目录（`pots-ui-config.json`、`ssh-hosts.json`、`models-dev-cache.json`） |
 | `POTS_UI_SSH_CONFIG_PATH` | 覆盖 OpenSSH 配置文件路径（默认 `~/.ssh/config`） |
 | `POTS_UI_PROTECT_REAL_HOME` | 设为 `1` 时在主进程拦截针对默认本机 `~/.pots` 的重启操作 |
+| `POTS_UI_MODELS_DEV_URL` | 覆盖 `Models.dev` v1 定价目录请求地址（默认 `https://models.dev/api.json`） |
+| `POTS_UI_MODELS_DEV_V2_URL` | 覆盖 `Models.dev` v2 决策分类器定价目录地址 |
+| `POTS_UI_DISABLE_REMOTE_PRICING` | 设为 `1` 时禁用外网 `Models.dev` 同步，仅使用本地缓存与内置离线兜底单价表 |
 
 ---
 
 ## 故障排查
 
-- **启动后未发现本机 Bot**：确认 `~/.pots/bots/<id>/bot.json` 存在，或在「主机管理」中添加自定义 `$POTS_HOME` 目录。如本机尚未部署 Pots，可在空态引导页点击「进入多机只读演示模式 (Demo Mode)」体验完整界面。
+- **启动后未发现本机 Bot**：确认 `~/.pots/bots/<id>/bot.json` 存在，或在终端运行 `pots init && pots start` 初始化实例，也可在「主机管理」中添加自定义 `$POTS_HOME` 目录或 SSH 远端主机。
 - **SSH 探测在第 2 步失败（`ERR_SSH_REMOTE_NODE`）**：请确认远端主机已安装 Node.js `>= 24`，并位于 `<potsHome>/bin/pots` 所指向路径或常见目录（`/opt/homebrew/bin/node`、`/usr/local/bin/node`、`~/.nvm`、`~/.fnm`、`~/.volta`）。
 - **Gateway 运行正常但 Bot 显示离线**：排查对应 Bot 的 `control.sock` 是否响应。当 Bot 目录路径接近 macOS Unix 套接字 104 字节上限时，`pots-ui` 会自动按与 `pi-durable-bot` 相同的 SHA-256 哈希算法解析系统临时目录中的回退套接字路径。
+- **离线环境模型计费**：无外网连接时应用冷启动零阻塞，自动优先使用 `<userData>/models-dev-cache.json` 本地缓存，缓存不存在时平滑降级至内置原厂离线兜底单价表。
 - **macOS 打包签名说明**：`npm run pack` 在 `electron-builder.yml` 中默认配置 `identity: "-"`（ad-hoc 签名），无需 Apple Developer 付费证书即可在本地构建并验证 `.app` 产物。
 
 ---
