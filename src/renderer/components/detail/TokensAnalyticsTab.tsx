@@ -832,6 +832,9 @@ export function TokensAnalyticsTab({
                   : item.billingKind === 'local'
                     ? '本地免费'
                     : 'API 按量';
+              const showBillingBadge = !(
+                item.billingKind === 'local' && item.costSource === 'local_free'
+              );
 
               return (
                 <div key={item.model} className="space-y-1">
@@ -844,16 +847,18 @@ export function TokensAnalyticsTab({
                       >
                         {item.model}
                       </span>
-                      <span
-                        className="text-[10px] px-1.5 py-0.5 rounded shrink-0"
-                        style={{
-                          backgroundColor: 'var(--bg-surface-subtle)',
-                          border: '1px solid var(--border-subtle)',
-                          color: 'var(--text-secondary)',
-                        }}
-                      >
-                        {billingLabel}
-                      </span>
+                      {showBillingBadge && (
+                        <span
+                          className="text-[10px] px-1.5 py-0.5 rounded shrink-0"
+                          style={{
+                            backgroundColor: 'var(--bg-surface-subtle)',
+                            border: '1px solid var(--border-subtle)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          {billingLabel}
+                        </span>
+                      )}
                       <CostSourceBadge costSource={item.costSource} />
                     </div>
                     <div className="font-mono-tech text-[11px] shrink-0" style={{ color: 'var(--text-secondary)' }}>

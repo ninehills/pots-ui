@@ -458,7 +458,7 @@ export const TopologyEdgeComponent = memo(function TopologyEdgeComponent({
               height: badgePlacement.height,
               ...badgeStyle,
             }}
-            className="font-mono-tech inline-flex items-center justify-center rounded-full px-1.5 text-[10px] font-medium leading-none whitespace-nowrap cursor-pointer select-none transition-transform hover:scale-105"
+            className="font-mono-tech inline-flex items-center justify-center rounded-full px-1.5 text-[10px] font-medium leading-none whitespace-nowrap cursor-pointer select-none transition-[color,background-color,border-color,opacity,box-shadow] duration-150"
           >
             {badgePlacement.label}
           </button>

@@ -147,7 +147,7 @@ function getSafeFitPadding(showMiniMap: boolean, isSplitCanvas: boolean): SafeFi
   return {
     top: isSplitCanvas ? '88px' : '64px',
     right: '24px',
-    bottom: showMiniMap ? '168px' : '62px',
+    bottom: showMiniMap ? '168px' : isSplitCanvas ? '78px' : '62px',
     left: '24px',
   };
 }
@@ -854,7 +854,7 @@ function TopologyCanvasInner({
             padding: {
               top: hasRightPanel ? '92px' : '68px',
               right: '36px',
-              bottom: showMiniMap ? '172px' : '90px',
+              bottom: showMiniMap ? '172px' : hasRightPanel ? '104px' : '90px',
               left: '36px',
             },
             maxZoom: 0.95,
@@ -873,7 +873,7 @@ function TopologyCanvasInner({
             padding: {
               top: hasRightPanel ? '92px' : '68px',
               right: '36px',
-              bottom: showMiniMap ? '172px' : '90px',
+              bottom: showMiniMap ? '172px' : hasRightPanel ? '104px' : '90px',
               left: '36px',
             },
             maxZoom: 0.95,
@@ -974,6 +974,8 @@ function TopologyCanvasInner({
     () => new Map(bots.map((b) => [b.id, b.status])),
     [bots],
   );
+
+  const isStackedLegend = hasRightPanel || (containerWidth > 0 && containerWidth < 860);
 
   const markerColors = theme === 'dark'
     ? {
@@ -1304,109 +1306,117 @@ function TopologyCanvasInner({
         )}
       </ReactFlow>
 
-      {focusLinkSummary && (
+      <div className="pointer-events-none absolute bottom-3 left-3 right-3 z-10 flex flex-col items-start gap-1.5">
+        {focusLinkSummary && (
+          <div
+            className="pointer-events-auto h-[28px] inline-flex items-center gap-2 rounded-lg px-2.5 text-[11px] font-mono-tech ellipsis-line"
+            style={{
+              maxWidth: showMiniMap ? 'calc(100% - 168px)' : '100%',
+              backgroundColor: 'var(--bg-surface)',
+              border: '1px solid var(--border-default)',
+              color: 'var(--text-secondary)',
+              boxShadow: 'var(--shadow-sm)',
+            }}
+            title="悬停或点击连线查看单边明细"
+          >
+            <span className="font-sans font-medium shrink-0" style={{ color: 'var(--text-primary)' }}>
+              关联链路
+            </span>
+            <span className="shrink-0">
+              {focusLinkSummary.channelEdges} 外部频道 ({focusLinkSummary.channelMessages} msg /{' '}
+              {focusLinkSummary.channelWakes} 唤醒)
+            </span>
+            {focusLinkSummary.interBotEdges > 0 && (
+              <>
+                <span style={{ color: 'var(--border-default)' }}>·</span>
+                <span className="shrink-0" style={{ color: 'var(--edge-mention-active)' }}>
+                  {focusLinkSummary.interBotEdges} 跨 Bot 协作 ({focusLinkSummary.interBotMessages} 次)
+                </span>
+              </>
+            )}
+            <span className="hidden md:inline font-sans text-[10px] ellipsis-line" style={{ color: 'var(--text-muted)' }}>
+              · 悬停或点击连线查看单边明细
+            </span>
+          </div>
+        )}
+
         <div
-          className="absolute bottom-[50px] left-3 z-10 h-[28px] inline-flex items-center gap-2 rounded-lg px-2.5 text-[11px] font-mono-tech ellipsis-line"
+          data-topology-legend="true"
+          className={`pointer-events-auto hidden sm:flex rounded-lg px-2.5 py-1.5 text-[10px] leading-tight ${
+            isStackedLegend
+              ? 'flex-col items-start gap-y-1'
+              : 'flex-wrap items-center gap-x-2 gap-y-1'
+          }`}
           style={{
-            maxWidth: showMiniMap ? 'calc(100% - 184px)' : 'calc(100% - 24px)',
+            maxWidth: 'calc(100% - 224px)',
             backgroundColor: 'var(--bg-surface)',
-            border: '1px solid var(--border-default)',
+            border: '1px solid var(--border-subtle)',
             color: 'var(--text-secondary)',
             boxShadow: 'var(--shadow-sm)',
           }}
-          title="悬停或点击连线查看单边明细"
         >
-          <span className="font-sans font-medium shrink-0" style={{ color: 'var(--text-primary)' }}>
-            关联链路
-          </span>
-          <span className="shrink-0">
-            {focusLinkSummary.channelEdges} 外部频道 ({focusLinkSummary.channelMessages} msg /{' '}
-            {focusLinkSummary.channelWakes} 唤醒)
-          </span>
-          {focusLinkSummary.interBotEdges > 0 && (
-            <>
-              <span style={{ color: 'var(--border-default)' }}>·</span>
-              <span className="shrink-0" style={{ color: 'var(--edge-mention-active)' }}>
-                {focusLinkSummary.interBotEdges} 跨 Bot 协作 ({focusLinkSummary.interBotMessages} 次)
-              </span>
-            </>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="inline-flex items-center gap-1 whitespace-nowrap" title="外部频道消息流">
+              <svg width="18" height="10" viewBox="0 0 18 10" aria-hidden="true">
+                <line x1="1" y1="5" x2="15" y2="5" stroke="var(--edge-channel-active)" strokeWidth="2" />
+                <path d="M 11.5 2.2 L 15.5 5 L 11.5 7.8" fill="none" stroke="var(--edge-channel-active)" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              频道消息
+            </span>
+            <span className="inline-flex items-center gap-1 whitespace-nowrap" title="跨 Bot 共享频道 @mention 协作">
+              <svg width="18" height="10" viewBox="0 0 18 10" aria-hidden="true">
+                <line x1="1" y1="5" x2="13" y2="5" stroke="var(--edge-mention-active)" strokeWidth="2" />
+                <path d="M 11 2 L 17 5 L 11 8 z" fill="var(--edge-mention-active)" />
+              </svg>
+              <span className="font-mono-tech font-semibold" style={{ color: 'var(--edge-mention-active)' }}>@</span>
+              跨 Bot 提及
+            </span>
+            <span className="inline-flex items-center gap-1 whitespace-nowrap" title="pots wake / pots chat 跨 Bot 唤醒">
+              <svg width="18" height="10" viewBox="0 0 18 10" aria-hidden="true">
+                <line x1="1" y1="5" x2="13" y2="5" stroke="var(--edge-wake-active)" strokeWidth="2" />
+                <path d="M 11 2 L 17 5 L 11 8 z" fill="var(--edge-wake-active)" />
+              </svg>
+              pots wake
+            </span>
+            <span className="inline-flex items-center gap-1 whitespace-nowrap" title="断连或异常告警边">
+              <svg width="16" height="10" viewBox="0 0 16 10" aria-hidden="true">
+                <line x1="1" y1="5" x2="15" y2="5" stroke="var(--edge-error)" strokeWidth="2" />
+              </svg>
+              异常
+            </span>
+          </div>
+
+          {!isStackedLegend && (
+            <span className="h-3.5 w-px shrink-0" style={{ backgroundColor: 'var(--border-default)' }} />
           )}
-          <span className="hidden md:inline font-sans text-[10px] ellipsis-line" style={{ color: 'var(--text-muted)' }}>
-            · 悬停或点击连线查看单边明细
-          </span>
-        </div>
-      )}
 
-      <div
-        data-topology-legend="true"
-        className="absolute bottom-3 left-3 z-10 hidden sm:flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[10px] whitespace-nowrap overflow-hidden"
-        style={{
-          maxWidth: hasRightPanel ? 'calc(100% - 220px)' : 'calc(100% - 240px)',
-          backgroundColor: 'var(--bg-surface)',
-          border: '1px solid var(--border-subtle)',
-          color: 'var(--text-secondary)',
-          boxShadow: 'var(--shadow-sm)',
-        }}
-      >
-        <div className="inline-flex items-center gap-2 shrink-0">
-          <span className="inline-flex items-center gap-1" title="外部频道消息流">
-            <svg width="18" height="10" viewBox="0 0 18 10" aria-hidden="true">
-              <line x1="1" y1="5" x2="15" y2="5" stroke="var(--edge-channel-active)" strokeWidth="2" />
-              <path d="M 11.5 2.2 L 15.5 5 L 11.5 7.8" fill="none" stroke="var(--edge-channel-active)" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-            频道消息
-          </span>
-          <span className="inline-flex items-center gap-1" title="跨 Bot 共享频道 @mention 协作">
-            <svg width="18" height="10" viewBox="0 0 18 10" aria-hidden="true">
-              <line x1="1" y1="5" x2="13" y2="5" stroke="var(--edge-mention-active)" strokeWidth="2" />
-              <path d="M 11 2 L 17 5 L 11 8 z" fill="var(--edge-mention-active)" />
-            </svg>
-            <span className="font-mono-tech font-semibold" style={{ color: 'var(--edge-mention-active)' }}>@</span>
-            跨 Bot 提及
-          </span>
-          <span className="hidden lg:inline-flex items-center gap-1" title="pots wake / pots chat 跨 Bot 唤醒">
-            <svg width="18" height="10" viewBox="0 0 18 10" aria-hidden="true">
-              <line x1="1" y1="5" x2="13" y2="5" stroke="var(--edge-wake-active)" strokeWidth="2" />
-              <path d="M 11 2 L 17 5 L 11 8 z" fill="var(--edge-wake-active)" />
-            </svg>
-            pots wake
-          </span>
-          <span className="hidden xl:inline-flex items-center gap-1" title="断连或异常告警边">
-            <svg width="16" height="10" viewBox="0 0 16 10" aria-hidden="true">
-              <line x1="1" y1="5" x2="15" y2="5" stroke="var(--edge-error)" strokeWidth="2" />
-            </svg>
-            异常
-          </span>
-        </div>
-
-        <span className="h-3.5 w-px shrink-0" style={{ backgroundColor: 'var(--border-default)' }} />
-
-        <div className="inline-flex items-center gap-2 shrink-0">
-          <span className="inline-flex items-center gap-1" title="近 1 小时内有消息，连续实线叠加流光脉冲">
-            <svg width="18" height="10" viewBox="0 0 18 10" aria-hidden="true">
-              <line x1="1" y1="5" x2="17" y2="5" stroke="var(--edge-channel-active)" strokeWidth="2.2" />
-              <circle cx="10" cy="5" r="2.2" fill="var(--edge-channel-active)" />
-            </svg>
-            &le;1h 活跃
-          </span>
-          <span className="inline-flex items-center gap-1" title="1~24 小时内有消息，静态连续实线">
-            <svg width="16" height="10" viewBox="0 0 16 10" aria-hidden="true">
-              <line x1="1" y1="5" x2="15" y2="5" stroke="var(--edge-channel-recent)" strokeWidth="1.5" opacity="0.72" />
-            </svg>
-            1~24h 近期
-          </span>
-          <span className="inline-flex items-center gap-1" title="超过 24 小时沉寂，柔和虚线">
-            <svg width="16" height="10" viewBox="0 0 16 10" aria-hidden="true">
-              <line x1="1" y1="5" x2="15" y2="5" stroke="var(--edge-channel-dormant)" strokeWidth="1.2" strokeDasharray="4 3" opacity="0.65" />
-            </svg>
-            &gt;24h 沉寂
-          </span>
-          <span className="hidden lg:inline-flex items-center gap-1" title="仅存在配置绑定、暂无历史消息">
-            <svg width="16" height="10" viewBox="0 0 16 10" aria-hidden="true">
-              <line x1="1" y1="5" x2="15" y2="5" stroke="var(--edge-channel-dormant)" strokeWidth="1.1" strokeDasharray="2 4" opacity="0.5" />
-            </svg>
-            无消息
-          </span>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="inline-flex items-center gap-1 whitespace-nowrap" title="近 1 小时内有消息，连续实线叠加流光脉冲">
+              <svg width="18" height="10" viewBox="0 0 18 10" aria-hidden="true">
+                <line x1="1" y1="5" x2="17" y2="5" stroke="var(--edge-channel-active)" strokeWidth="2.2" />
+                <circle cx="10" cy="5" r="2.2" fill="var(--edge-channel-active)" />
+              </svg>
+              &le;1h 活跃
+            </span>
+            <span className="inline-flex items-center gap-1 whitespace-nowrap" title="1~24 小时内有消息，静态连续实线">
+              <svg width="16" height="10" viewBox="0 0 16 10" aria-hidden="true">
+                <line x1="1" y1="5" x2="15" y2="5" stroke="var(--edge-channel-recent)" strokeWidth="1.5" opacity="0.72" />
+              </svg>
+              1~24h 近期
+            </span>
+            <span className="inline-flex items-center gap-1 whitespace-nowrap" title="超过 24 小时沉寂，柔和虚线">
+              <svg width="16" height="10" viewBox="0 0 16 10" aria-hidden="true">
+                <line x1="1" y1="5" x2="15" y2="5" stroke="var(--edge-channel-dormant)" strokeWidth="1.2" strokeDasharray="4 3" opacity="0.65" />
+              </svg>
+              &gt;24h 沉寂
+            </span>
+            <span className="inline-flex items-center gap-1 whitespace-nowrap" title="仅存在配置绑定、暂无历史消息">
+              <svg width="16" height="10" viewBox="0 0 16 10" aria-hidden="true">
+                <line x1="1" y1="5" x2="15" y2="5" stroke="var(--edge-channel-dormant)" strokeWidth="1.1" strokeDasharray="2 4" opacity="0.5" />
+              </svg>
+              无消息
+            </span>
+          </div>
         </div>
       </div>
 
