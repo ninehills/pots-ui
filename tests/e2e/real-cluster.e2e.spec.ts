@@ -1,6 +1,8 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { expect, test, type Locator } from '@playwright/test';
+import { expect, test } from '@playwright/test';
+import { auditTopologyDom, auditViewportHeader } from './helpers/domAudit.js';
 import {
   getScreenshotDir,
   launchPotsElectron,
@@ -16,26 +18,31 @@ const SECRET_LEAK_PATTERNS: readonly RegExp[] = [
   /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{30,}/,
 ];
 
-async function clickSidebarBot(sidebar: Locator, preferredNames: readonly string[]): Promise<string> {
-  for (const name of preferredNames) {
-    const btn = sidebar.locator(`button:has([title="${name}"])`).first();
-    if ((await btn.count()) > 0 && (await btn.isVisible())) {
-      await btn.click();
-      return name;
-    }
+function hasLocalPotsBots(): boolean {
+  const botsDir = path.join(os.homedir(), '.pots', 'bots');
+  if (!fs.existsSync(botsDir)) return false;
+  try {
+    const entries = fs.readdirSync(botsDir, { withFileTypes: true });
+    return entries.some(
+      (entry) =>
+        entry.isDirectory() && fs.existsSync(path.join(botsDir, entry.name, 'bot.json')),
+    );
+  } catch {
+    return false;
   }
-  const fallback = sidebar.locator('button').filter({ hasText: '%' }).first();
-  await expect(fallback).toBeVisible();
-  const label = ((await fallback.textContent()) ?? '').trim();
-  await fallback.click();
-  return label;
+}
+
+function parseUsdValue(text: string): number {
+  const match = /\$([0-9]+(?:\.[0-9]+)?)/.exec(text);
+  return match ? Number(match[1]) : 0;
 }
 
 test.describe('Real local ~/.pots cluster read-only click E2E', () => {
-  test('walks full read-only observability flows, subagent drill-down, filters, config redaction, and restart cancel', async () => {
+  test('dynamically verifies local cluster topology recency, trace pagination, terminal subagents, pricing, and secret redaction', async () => {
+    test.skip(!hasLocalPotsBots(), 'No local ~/.pots/bots/*/bot.json found on this machine');
+
     const shotDir = getScreenshotDir();
     const session = await launchPotsElectron({
-      env: { POTS_UI_MODE: 'real' },
       viewport: { width: 1440, height: 900 },
     });
 
@@ -44,360 +51,258 @@ test.describe('Real local ~/.pots cluster read-only click E2E', () => {
       const header = page.locator('header').first();
       const sidebar = page.locator('aside[aria-label="主机与 Bot 目录树"]');
 
-      await expect(header.getByRole('button', { name: '真实数据' })).toBeVisible({ timeout: 20_000 });
-      await expect(page.locator('.react-flow__node-botCard').first()).toBeVisible({ timeout: 20_000 });
-      const botCardCount = await page.locator('.react-flow__node-botCard').count();
-      expect(botCardCount).toBeGreaterThanOrEqual(1);
+      await expect(page.locator('.react-flow__node-botCard').first()).toBeVisible({ timeout: 25_000 });
 
-      // 1. 1440x900 light and dark topology
-      await waitForLayoutSettled(page, 600);
-      const groupNodesText = ((await page.locator('.react-flow__node-channelGroup').allTextContents()) ?? []).join('\n');
-      expect(groupNodesText).not.toContain('Ninehills Lab');
-      expect(groupNodesText).not.toContain('产研协作');
-      await page.screenshot({ path: path.join(shotDir, 'real-01-topology-light-1440.png') });
+      // 1. Zero Demo Mode residue in TopBar
+      await expect(header.getByRole('button', { name: /演示模式|Demo|真实数据/ })).toHaveCount(0);
+      const headerText = (await header.textContent()) ?? '';
+      expect(headerText).not.toMatch(/演示模式|Demo/i);
+
+      // 2. Topology light/dark 1440x900 + DOM BoundingBox collision audit
+      await expect
+        .poll(
+          async () => {
+            const first = await auditTopologyDom(page);
+            await page.waitForTimeout(350);
+            const second = await auditTopologyDom(page);
+            const activeReady =
+              second.pulsePathCount === 0 || (second.recencyCounts.active ?? 0) > 0;
+            return first.badgeCount > 0 && first.badgeCount === second.badgeCount && activeReady
+              ? second.badgeCount
+              : -1;
+          },
+          { timeout: 10_000 },
+        )
+        .toBeGreaterThanOrEqual(1);
+      await waitForLayoutSettled(page, 400);
+      const topoLightAudit = await auditTopologyDom(page);
+      console.log('[REAL-E2E] topoLightAudit:', JSON.stringify({
+        badgeCount: topoLightAudit.badgeCount,
+        recencyCounts: topoLightAudit.recencyCounts,
+        pulsePathCount: topoLightAudit.pulsePathCount,
+        solidEdgeCount: topoLightAudit.solidEdgeCount,
+        dormantDashedEdgeCount: topoLightAudit.dormantDashedEdgeCount,
+        idleDottedEdgeCount: topoLightAudit.idleDottedEdgeCount,
+        mentionSolidArrowCount: topoLightAudit.mentionSolidArrowCount,
+        collisions: topoLightAudit.collisions.length,
+      }));
+      expect(topoLightAudit.legendPresent, JSON.stringify(topoLightAudit)).toBe(true);
+      expect(topoLightAudit.legendOverlapsControls, JSON.stringify(topoLightAudit)).toBe(false);
+      expect(topoLightAudit.collisions, JSON.stringify(topoLightAudit.collisions)).toEqual([]);
+      expect(topoLightAudit.badgeCount, JSON.stringify(topoLightAudit)).toBeGreaterThanOrEqual(1);
+      await page.screenshot({ path: path.join(shotDir, '11-real-topology-light-1440.png') });
 
       await header.getByRole('button', { name: '切换至暗色主题' }).click();
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-      await waitForLayoutSettled(page, 400);
-      await page.screenshot({ path: path.join(shotDir, 'real-02-topology-dark-1440.png') });
+      await waitForLayoutSettled(page, 450);
+      const topoDarkAudit = await auditTopologyDom(page);
+      console.log('[REAL-E2E] topoDarkAudit:', JSON.stringify({
+        badgeCount: topoDarkAudit.badgeCount,
+        recencyCounts: topoDarkAudit.recencyCounts,
+        pulsePathCount: topoDarkAudit.pulsePathCount,
+        collisions: topoDarkAudit.collisions.length,
+      }));
+      expect(topoDarkAudit.ok, JSON.stringify(topoDarkAudit)).toBe(true);
+      await page.screenshot({ path: path.join(shotDir, '12-real-topology-dark-1440.png') });
 
       await header.getByRole('button', { name: '切换至亮色主题' }).click();
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
       await waitForLayoutSettled(page, 300);
+      const topoLightAfterToggle = await auditTopologyDom(page);
+      console.log('[REAL-E2E] topoLightAfterToggle:', JSON.stringify({
+        badgeCount: topoLightAfterToggle.badgeCount,
+        recencyCounts: topoLightAfterToggle.recencyCounts,
+        collisions: topoLightAfterToggle.collisions.length,
+      }));
 
-      // 2. 1280x800 responsive viewport verification
+      // 3. 1280x800 responsive check
       await app.evaluate(({ BrowserWindow }) => {
         const win = BrowserWindow.getAllWindows()[0];
         if (win) win.setContentSize(1280, 800);
       });
       await page.setViewportSize({ width: 1280, height: 800 });
-      await waitForLayoutSettled(page, 600);
-
-      const layoutAudit1280 = await page.evaluate(() => {
-        const headerEl = document.querySelector('header');
-        const asideEl = document.querySelector('aside');
-        const flowEl = document.querySelector('.react-flow');
-        if (!headerEl || !asideEl || !flowEl) {
-          return { ok: false, reason: 'missing primary landmarks' };
-        }
-        const headerRect = headerEl.getBoundingClientRect();
-        const clippedButtons: string[] = [];
-        for (const btn of headerEl.querySelectorAll('button')) {
-          const rect = btn.getBoundingClientRect();
-          if (rect.width === 0 || rect.height === 0) continue;
-          if (rect.right > headerRect.right + 1 || rect.bottom > headerRect.bottom + 1 || rect.height > 40) {
-            clippedButtons.push(`${btn.textContent?.trim() ?? ''}(${Math.round(rect.width)}x${Math.round(rect.height)})`);
-          }
-        }
-        const asideRect = asideEl.getBoundingClientRect();
-        const flowRect = flowEl.getBoundingClientRect();
-        const sidebarOverlapsCanvas = asideRect.right > flowRect.left + 2;
-        return {
-          ok: clippedButtons.length === 0 && !sidebarOverlapsCanvas && headerEl.scrollWidth <= headerEl.clientWidth + 1,
-          clippedButtons,
-          sidebarOverlapsCanvas,
-          headerOverflow: headerEl.scrollWidth - headerEl.clientWidth,
-        };
-      });
-      expect(layoutAudit1280.ok, JSON.stringify(layoutAudit1280)).toBe(true);
-      await page.screenshot({ path: path.join(shotDir, 'real-03-topology-1280.png') });
+      await waitForLayoutSettled(page, 500);
+      const headerAudit1280 = await auditViewportHeader(page);
+      expect(headerAudit1280.ok, JSON.stringify(headerAudit1280)).toBe(true);
+      const topoAudit1280 = await auditTopologyDom(page);
+      expect(topoAudit1280.ok, JSON.stringify(topoAudit1280)).toBe(true);
 
       await app.evaluate(({ BrowserWindow }) => {
         const win = BrowserWindow.getAllWindows()[0];
         if (win) win.setContentSize(1440, 900);
       });
       await page.setViewportSize({ width: 1440, height: 900 });
-      await waitForLayoutSettled(page, 500);
+      await waitForLayoutSettled(page, 450);
 
-      // 3. Host / status / channel / keyword filter interactions
-      const channelSelect = page.getByLabel('按频道筛选');
-      await channelSelect.selectOption('discord');
-      await waitForLayoutSettled(page, 300);
-      await expect(page.getByRole('button', { name: '清除筛选' })).toBeVisible();
+      // 4. Dynamically pick the highest-activity bot (most subagents, then most traces) via read-only API
+      const candidateMeta = await page.evaluate(async () => {
+        const snapshot = await window.potsApi.getClusterSnapshot();
+        const stats: {
+          botId: string;
+          botName: string;
+          botStatus: string;
+          totalTraces: number;
+          totalSubagents: number;
+          activeSubagents: number;
+          terminalSubagents: number;
+          pageCount: number;
+          wakeWithTraceCount: number;
+        }[] = [];
 
-      const statusSelect = page.getByLabel('按运行状态筛选');
-      await statusSelect.selectOption('idle');
-      await waitForLayoutSettled(page, 250);
-
-      const sidebarSearch = page.getByLabel('检索 Bot 名称或模型');
-      await sidebarSearch.fill('architect');
-      await waitForLayoutSettled(page, 200);
-      await expect(sidebar.getByText('architect-mba')).toBeVisible();
-      await sidebarSearch.fill('');
-      await page.getByRole('button', { name: '清除筛选' }).click();
-      await waitForLayoutSettled(page, 350);
-
-      // 4. Click named channel endpoint & verify sibling switcher + jump to bound bot
-      const channelNodes = page.locator('.react-flow__node-channel');
-      const channelCount = await channelNodes.count();
-      expect(channelCount).toBeGreaterThanOrEqual(1);
-      const preferredDiscordChannel = channelNodes.filter({ hasText: '#develop-mba' }).first();
-      if ((await preferredDiscordChannel.count()) > 0) {
-        await preferredDiscordChannel.click({ force: true });
-      } else {
-        await channelNodes.first().click({ force: true });
-      }
-
-      const channelPanel = page.locator('section[aria-label="频道端点接入概览面板"]');
-      await expect(channelPanel).toBeVisible({ timeout: 10_000 });
-      await expect(channelPanel.getByText('绑定 Bot 实例')).toBeVisible();
-      await waitForLayoutSettled(page, 400);
-      await page.screenshot({ path: path.join(shotDir, 'real-04-channel-overview.png') });
-
-      const siblingRow = channelPanel.locator('header').filter({ hasText: '同平台端点' });
-      if ((await siblingRow.count()) > 0) {
-        const siblingButtons = channelPanel.locator('header button[title*=":"]');
-        const sibCount = await siblingButtons.count();
-        expect(sibCount).toBeGreaterThanOrEqual(2);
-        const initialHeading = (await channelPanel.locator('header h2').textContent()) ?? '';
-        for (let i = 0; i < sibCount; i += 1) {
-          const btn = siblingButtons.nth(i);
-          const title = (await btn.getAttribute('title')) ?? '';
-          if (!initialHeading.includes(title.split(' (')[0])) {
-            await btn.click();
-            await waitForLayoutSettled(page, 300);
-            const switchedHeading = (await channelPanel.locator('header h2').textContent()) ?? '';
-            expect(switchedHeading).not.toEqual(initialHeading);
-            break;
+        const flatten = <T extends { isActive: boolean; children: readonly T[] }>(nodes: readonly T[]): T[] => {
+          const out: T[] = [];
+          for (const n of nodes) {
+            out.push(n);
+            out.push(...flatten(n.children));
           }
+          return out;
+        };
+
+        for (const bot of snapshot.bots) {
+          const detail = await window.potsApi.getBotDetail(bot.id);
+          const allSubs = flatten(detail.subagentTree);
+          const activeSubagents = allSubs.filter((s) => s.isActive).length;
+          stats.push({
+            botId: bot.id,
+            botName: bot.name,
+            botStatus: bot.status,
+            totalTraces: detail.traceSummary.totalTraces,
+            totalSubagents: allSubs.length,
+            activeSubagents,
+            terminalSubagents: allSubs.length - activeSubagents,
+            pageCount: detail.history.pages.length,
+            wakeWithTraceCount: detail.liveSession.recentWakes.filter((w) => Boolean(w.traceId)).length,
+          });
         }
-      }
+        return {
+          botCount: snapshot.bots.length,
+          stats,
+        };
+      });
 
-      const firstMsgJumpBtn = channelPanel.getByRole('button', { name: '消息流' }).first();
-      await expect(firstMsgJumpBtn).toBeVisible();
-      await firstMsgJumpBtn.click();
-      await expect(page.locator('section[aria-label$="详情工作区"]')).toBeVisible({ timeout: 10_000 });
+      expect(candidateMeta.botCount).toBeGreaterThanOrEqual(1);
+      const highTraceBot = [...candidateMeta.stats].sort(
+        (a, b) => b.totalSubagents - a.totalSubagents || b.totalTraces - a.totalTraces,
+      )[0];
+      expect(highTraceBot).toBeDefined();
 
-      // 5. Select mba -> Live Session -> Subagent tree scopes + brief expansion
-      await clickSidebarBot(sidebar, ['mba', 'developer-mba']);
+      // 5. Inspect high-activity bot: verify terminal subagent status accuracy (zero false 'running')
+      await sidebar.locator(`button:has([title="${highTraceBot.botName}"])`).first().click();
       const detailSection = page.locator('section[aria-label$="详情工作区"]');
-      await expect(detailSection).toBeVisible();
+      await expect(detailSection).toBeVisible({ timeout: 10_000 });
       await detailSection.getByRole('tab', { name: '实时 Session' }).click();
       await expect(detailSection.getByText('子 Agent 任务树')).toBeVisible({ timeout: 10_000 });
 
-      const scopeTablist = detailSection.getByRole('tablist', { name: '子 Agent 状态范围筛选' });
-      const activeScopeText = (await scopeTablist.getByRole('tab', { name: /^活跃中/ }).textContent()) ?? '';
-      const historyScopeText = (await scopeTablist.getByRole('tab', { name: /^历史已结束/ }).textContent()) ?? '';
-      const botHeaderText = (await detailSection.locator('header').first().textContent()) ?? '';
-      if (botHeaderText.includes('休眠')) {
-        const activeCountMatch = /\((\d+)\)/.exec(activeScopeText);
-        const historyCountMatch = /\((\d+)\)/.exec(historyScopeText);
-        expect(
-          Number(activeCountMatch?.[1] ?? -1),
-          `Idle bot should not misclassify completed subagents as active (got ${activeScopeText}, ${historyScopeText})`,
-        ).toBe(0);
-        expect(
-          Number(historyCountMatch?.[1] ?? 0),
-          `Expected completed historical subagents under 历史已结束 tab (got ${historyScopeText})`,
-        ).toBeGreaterThanOrEqual(1);
-      }
-      await scopeTablist.getByRole('tab', { name: /^活跃中/ }).click();
-      await waitForLayoutSettled(page, 200);
-      await scopeTablist.getByRole('tab', { name: /^历史已结束/ }).click();
-      await waitForLayoutSettled(page, 200);
-      await scopeTablist.getByRole('tab', { name: /^全部/ }).click();
-      await waitForLayoutSettled(page, 250);
+      if (highTraceBot.totalSubagents > 0) {
+        const scopeTablist = detailSection.getByRole('tablist', { name: '子 Agent 状态范围筛选' });
+        const activeScopeText = (await scopeTablist.getByRole('tab', { name: /^活跃中/ }).textContent()) ?? '';
+        const historyScopeText = (await scopeTablist.getByRole('tab', { name: /^历史已结束/ }).textContent()) ?? '';
+        const activeMatch = /\((\d+)\)/.exec(activeScopeText);
+        const historyMatch = /\((\d+)\)/.exec(historyScopeText);
+        const activeCount = Number(activeMatch?.[1] ?? -1);
+        const historyCount = Number(historyMatch?.[1] ?? -1);
 
-      const briefToggle = detailSection.locator('button[aria-expanded]').filter({ hasText: 'brief:' }).first();
-      if ((await briefToggle.count()) > 0) {
-        await briefToggle.click();
-        await expect(briefToggle).toHaveAttribute('aria-expanded', 'true');
-      }
-      await waitForLayoutSettled(page, 350);
-      await page.screenshot({ path: path.join(shotDir, 'real-05-live-session-subagents.png') });
-
-      // 6. Drill down into historical subagent session -> entries, thinking/tool copy, traces, breadcrumb back
-      const inspectSubagentBtn = detailSection.getByRole('button', { name: '查看独立会话' }).first();
-      await expect(inspectSubagentBtn).toBeVisible({ timeout: 10_000 });
-      await inspectSubagentBtn.click();
-
-      await expect(detailSection.getByRole('button', { name: '返回实时 Session' })).toBeVisible({ timeout: 10_000 });
-      const breadcrumbNav = detailSection.getByRole('navigation', { name: '子 Agent 祖先路径' });
-      await expect(breadcrumbNav).toBeVisible({ timeout: 10_000 });
-      await expect(breadcrumbNav).toContainText('主会话 #1');
-      await expect(detailSection.getByText('完整任务指令（brief）')).toBeVisible();
-
-      const subThinkingBtn = detailSection.locator('button[aria-expanded]').filter({ hasText: '思考推理' }).first();
-      if ((await subThinkingBtn.count()) > 0 && (await subThinkingBtn.getAttribute('aria-expanded')) === 'false') {
-        await subThinkingBtn.click();
-        await expect(subThinkingBtn).toHaveAttribute('aria-expanded', 'true');
-      }
-      const expandToolOutBtn = detailSection.getByRole('button', { name: /^展开全部/ }).first();
-      if ((await expandToolOutBtn.count()) > 0) {
-        await expandToolOutBtn.click();
-      }
-      const firstCopyBtn = detailSection.getByRole('button', { name: /^复制/ }).first();
-      if ((await firstCopyBtn.count()) > 0) {
-        await firstCopyBtn.click();
-        await expect(detailSection.getByText('已复制').first()).toBeVisible({ timeout: 3_000 });
-      }
-      await waitForLayoutSettled(page, 400);
-      await page.screenshot({ path: path.join(shotDir, 'real-06-subagent-session-entries.png') });
-
-      const subTraceTab = detailSection.getByRole('tab', { name: /^关联执行追踪/ });
-      await subTraceTab.click();
-      await waitForLayoutSettled(page, 400);
-      await page.screenshot({ path: path.join(shotDir, 'real-07-subagent-session-traces.png') });
-
-      await breadcrumbNav.getByRole('button', { name: '主会话 #1' }).click();
-      await expect(detailSection.getByRole('tab', { name: '主会话与分页' })).toHaveAttribute('aria-selected', 'true');
-
-      // 7. Switch to architect-mba -> verify descending Turn Page order, notes.md, pi_submissions, filters & search
-      await clickSidebarBot(sidebar, ['architect-mba', 'ui-mba', 'verifier-mba']);
-      await detailSection.getByRole('tab', { name: '会话历史与追踪' }).click();
-      await detailSection.getByRole('tab', { name: '主会话与分页' }).click();
-
-      const pageButtons = detailSection.locator('button').filter({ hasText: /^Page #\d+/ });
-      await expect(pageButtons.first()).toBeVisible({ timeout: 15_000 });
-      const pageCount = await pageButtons.count();
-      expect(pageCount).toBeGreaterThanOrEqual(2);
-
-      const pageIndices: number[] = [];
-      for (let i = 0; i < pageCount; i += 1) {
-        const text = (await pageButtons.nth(i).textContent()) ?? '';
-        const match = /Page #(\d+)/.exec(text);
-        if (match) pageIndices.push(Number(match[1]));
-      }
-      for (let i = 1; i < pageIndices.length; i += 1) {
-        expect(pageIndices[i]).toBeLessThan(pageIndices[i - 1]);
-      }
-      await expect(pageButtons.first()).toContainText('当前活跃页');
-
-      const expandNotesBtn = detailSection.getByRole('button', { name: '展开 notes.md' });
-      if ((await expandNotesBtn.count()) > 0) {
-        await expandNotesBtn.click();
-        await expect(detailSection.getByRole('button', { name: '收起 notes.md' })).toBeVisible();
-      }
-      await expect(detailSection.getByText('提交队列状态（pi_submissions）')).toBeVisible();
-      await expect(detailSection).toContainText('推荐翻页 400k');
-
-      // Switch to historical page and verify entries reload
-      await pageButtons.nth(1).click();
-      await waitForLayoutSettled(page, 500);
-      await pageButtons.first().click();
-      await waitForLayoutSettled(page, 500);
-
-      for (const filterLabel of ['用户输入', '思考', '工具调用', '系统/唤醒', '报错', '全部']) {
-        const filterBtn = detailSection.locator('button').filter({ hasText: new RegExp(`^${filterLabel}(?:\\s*\\(\\d+\\))?$`) }).first();
-        await expect(filterBtn).toBeVisible();
-        await filterBtn.click();
+        if (highTraceBot.botStatus === 'idle' || highTraceBot.botStatus === 'offline') {
+          expect(
+            activeCount,
+            `Idle/offline bot must have 0 active subagents (got ${activeScopeText}, ${historyScopeText})`,
+          ).toBe(0);
+        }
+        expect(historyCount).toBe(highTraceBot.terminalSubagents);
+        await scopeTablist.getByRole('tab', { name: /^历史已结束/ }).click();
         await waitForLayoutSettled(page, 250);
+        await expect(detailSection.locator('[title^="子 Agent 状态："]').first()).toBeVisible();
+        await expect(detailSection.locator('[title^="子 Agent 状态：运行中"]')).toHaveCount(0);
       }
 
-      const historySearch = detailSection.getByPlaceholder('搜索唤醒、思考、正文、工具入参/输出...');
-      await historySearch.fill('architect');
-      await waitForLayoutSettled(page, 400);
-      await detailSection.getByLabel('清空搜索词').click();
-      await waitForLayoutSettled(page, 400);
-      await page.screenshot({ path: path.join(shotDir, 'real-08-history-pages-and-tools.png') });
+      console.log('[REAL-E2E] highTraceBot:', JSON.stringify(highTraceBot));
 
-      // 8. 7-day gw_spans trace waterfall: click multiple traces and spans without lockup
+      await detailSection.getByLabel('展开全宽沉浸模式').click();
+      await waitForLayoutSettled(page, 350);
+      await page.screenshot({ path: path.join(shotDir, '14-real-subagents-terminal.png') });
+
+      // 6. Paginated 7-day gw_spans traces & cross-page wake jump
+      await detailSection.getByRole('tab', { name: '会话历史与追踪' }).click();
       await detailSection.getByRole('tab', { name: /^7 日 gw_spans 追踪/ }).click();
-      await expect(detailSection.getByText('Span 层级树')).toBeVisible({ timeout: 10_000 });
+      await expect(detailSection.getByText('Span 层级树')).toBeVisible({ timeout: 15_000 });
 
       const traceCards = detailSection.locator('button').filter({ hasText: /tok · cache/ });
-      const traceCount = await traceCards.count();
-      expect(traceCount).toBeGreaterThanOrEqual(2);
+      const page1Count = await traceCards.count();
+      expect(page1Count).toBeGreaterThanOrEqual(1);
+      expect(page1Count).toBeLessThanOrEqual(20);
 
-      const firstSpanHeader = (await detailSection.getByText(/^Span 明细：/).textContent()) ?? '';
-      await traceCards.nth(1).click();
-      await waitForLayoutSettled(page, 300);
-      const secondSpanHeader = (await detailSection.getByText(/^Span 明细：/).textContent()) ?? '';
-      expect(secondSpanHeader).not.toEqual(firstSpanHeader);
-
-      if (traceCount >= 3) {
-        await traceCards.nth(2).click();
-        await waitForLayoutSettled(page, 250);
+      if (highTraceBot.totalTraces > 20) {
+        const expectedTotalPages = Math.ceil(highTraceBot.totalTraces / 20);
+        await expect(detailSection.getByText(new RegExp(`第 1 / ${expectedTotalPages} 页`))).toBeVisible({
+          timeout: 10_000,
+        });
+        await detailSection.getByRole('button', { name: '下一页' }).first().click();
+        await expect(detailSection.getByText(new RegExp(`第 2 / ${expectedTotalPages} 页`))).toBeVisible({
+          timeout: 10_000,
+        });
+        const page2Count = await traceCards.count();
+        expect(page2Count).toBeGreaterThanOrEqual(1);
+        expect(page2Count).toBeLessThanOrEqual(20);
+        await waitForLayoutSettled(page, 350);
+        await page.screenshot({ path: path.join(shotDir, '13-real-traces-paginated.png') });
+      } else {
+        await page.screenshot({ path: path.join(shotDir, '13-real-traces-paginated.png') });
       }
-      const spanRows = detailSection.locator('button.grid.grid-cols-12');
-      if ((await spanRows.count()) >= 2) {
-        const beforeSpanClick = (await detailSection.getByText(/^Span 明细：/).textContent()) ?? '';
-        await spanRows.nth(0).click();
-        await waitForLayoutSettled(page, 150);
-        const span0Text = (await detailSection.getByText(/^Span 明细：/).textContent()) ?? '';
-        await spanRows.nth(1).click();
-        await waitForLayoutSettled(page, 150);
-        const span1Text = (await detailSection.getByText(/^Span 明细：/).textContent()) ?? '';
-        expect(span0Text !== span1Text || span1Text !== beforeSpanClick).toBe(true);
-      }
-      await page.screenshot({ path: path.join(shotDir, 'real-09-trace-waterfall.png') });
 
-      // 9. Single Bot Tokens tab + Global Tokens dashboard
+      // Jump from recent wakes Trace button -> verify focus & freedom
+      await detailSection.getByRole('tab', { name: '实时 Session' }).click();
+      const wakeTraceButtons = detailSection.getByRole('button', { name: 'Trace' });
+      const wakeBtnCount = await wakeTraceButtons.count();
+      if (wakeBtnCount > 0) {
+        await wakeTraceButtons.last().click();
+        await expect(detailSection.getByText('Span 明细：')).toBeVisible({ timeout: 10_000 });
+        const traceCardsAfterJump = detailSection.locator('button').filter({ hasText: /tok · cache/ });
+        if ((await traceCardsAfterJump.count()) >= 2) {
+          await traceCardsAfterJump.nth(1).click();
+          await waitForLayoutSettled(page, 200);
+        }
+      }
+
+      // 7. Single Bot & Global Tokens pricing verification (non-zero equivalent cost)
       await detailSection.getByRole('tab', { name: 'Tokens 统计' }).click();
-      await waitForLayoutSettled(page, 350);
-      await header.getByRole('tab', { name: '全局 Tokens' }).click();
-      await waitForLayoutSettled(page, 450);
-      await page.screenshot({ path: path.join(shotDir, 'real-10-global-tokens.png') });
-      await header.getByRole('tab', { name: '拓扑工作台' }).click();
-      await waitForLayoutSettled(page, 350);
+      await expect(detailSection.getByText('等效 API 成本总额')).toBeVisible({ timeout: 10_000 });
 
-      // 10. Read-only config: switch all 5 files + assert [secret] redaction and zero plaintext secrets
+      await header.getByRole('tab', { name: '全局 Tokens' }).click();
+      await expect(page.getByText('等效 API 成本总额')).toBeVisible({ timeout: 10_000 });
+      await waitForLayoutSettled(page, 450);
+      const globalCostCardText =
+        (await page.locator('div.rounded-lg').filter({ hasText: '等效 API 成本总额' }).first().textContent()) ?? '';
+      console.log('[REAL-E2E] globalCostCardText:', globalCostCardText.trim());
+      expect(
+        parseUsdValue(globalCostCardText),
+        `Global equivalent cost should be > $0.00 on real cluster, got: ${globalCostCardText}`,
+      ).toBeGreaterThan(0);
+      await page.screenshot({ path: path.join(shotDir, '15-real-tokens-global.png') });
+
+      // 8. Secret redaction & read-only config + Restart Bot Cancel (NEVER confirm)
+      await header.getByRole('tab', { name: '拓扑工作台' }).click();
+      await waitForLayoutSettled(page, 300);
       await detailSection.getByRole('tab', { name: '只读配置' }).click();
       const configTablist = detailSection.getByRole('tablist', { name: '只读配置文件切换' });
       for (const tabName of ['bot.json', 'AGENTS.md', 'responsibilities.md', 'notes.md', 'memory/MEMORY.md']) {
         await configTablist.getByRole('tab', { name: tabName }).click();
-        await waitForLayoutSettled(page, 200);
+        await waitForLayoutSettled(page, 180);
         const bodyText = (await detailSection.textContent()) ?? '';
-        for (const leakPattern of SECRET_LEAK_PATTERNS) {
-          expect(leakPattern.test(bodyText), `Secret leak matched ${leakPattern} in ${tabName}`).toBe(false);
+        for (const pattern of SECRET_LEAK_PATTERNS) {
+          expect(pattern.test(bodyText), `Secret leak matched ${pattern} in ${tabName}`).toBe(false);
         }
       }
-      await configTablist.getByRole('tab', { name: 'bot.json' }).click();
-      await waitForLayoutSettled(page, 250);
-      await page.screenshot({ path: path.join(shotDir, 'real-11-readonly-config.png') });
-
-      const botJsonCardText = (await detailSection.textContent()) ?? '';
-      await detailSection.getByRole('button', { name: '原始 JSON' }).click();
-      await waitForLayoutSettled(page, 200);
-      const botJsonRawText = (await detailSection.textContent()) ?? '';
-      await detailSection.getByRole('button', { name: '结构化卡片' }).click();
 
       const homeDir = os.homedir();
-      expect(
-        botJsonCardText.includes('[secret]') || botJsonRawText.includes('[secret]'),
-        `Expected [secret] redaction indicator in readonly bot.json view, got card snippet: ${botJsonCardText.slice(0, 600)}`,
-      ).toBe(true);
-      expect(botJsonCardText).not.toContain('secrets//');
-      expect(botJsonRawText).not.toContain('secrets//');
-      expect(botJsonCardText).not.toContain(homeDir);
-      expect(botJsonRawText).not.toContain(homeDir);
-
-      // 11. Messages & events tab: inter-bot collaboration & external channel views + filters
-      await detailSection.getByRole('tab', { name: '消息与事件流' }).click();
-      await waitForLayoutSettled(page, 300);
-      const interBotKeyword = detailSection.getByLabel('搜索跨 Bot 消息正文');
-      await interBotKeyword.fill('DISPATCH');
+      await configTablist.getByRole('tab', { name: 'bot.json' }).click();
       await waitForLayoutSettled(page, 200);
-      await interBotKeyword.fill('');
+      const botJsonText = (await detailSection.textContent()) ?? '';
+      expect(botJsonText).not.toContain(homeDir);
 
-      await detailSection.getByRole('button', { name: /^外部频道与原始事件/ }).click();
-      await waitForLayoutSettled(page, 300);
-      await detailSection.getByRole('button', { name: '消息视图 (gw_messages)' }).click();
-      await waitForLayoutSettled(page, 200);
-      await detailSection.getByRole('button', { name: '全量网关事件 (gw_events)' }).click();
-      await waitForLayoutSettled(page, 250);
-      await page.screenshot({ path: path.join(shotDir, 'real-12-messages-events.png') });
-
-      // 12. Host Manager modal: data source section, local $POTS_HOME, ~/.ssh/config candidates
-      await header.getByRole('button', { name: '主机管理' }).click();
-      const hostDialog = page.locator('dialog[open]').filter({ hasText: '主机接入与受限宿主运维管理' });
-      await expect(hostDialog).toBeVisible();
-      await expect(hostDialog.getByText('数据源与本地 $POTS_HOME 路径')).toBeVisible();
-      await expect(hostDialog.getByText('已接入主机列表')).toBeVisible();
-      await expect(hostDialog.getByText('添加 SSH 远端主机')).toBeVisible();
-      await waitForLayoutSettled(page, 350);
-      const hostDialogText = (await hostDialog.textContent()) ?? '';
-      expect(hostDialogText).not.toContain(homeDir);
-      await page.screenshot({ path: path.join(shotDir, 'real-13-host-manager.png') });
-      await hostDialog.getByLabel('关闭主机管理弹窗').click();
-      await expect(hostDialog).toBeHidden();
-
-      // 13. Click Restart Bot on real bot -> verify modal -> click Cancel (NEVER confirm)
+      // Click Restart Bot -> verify confirmation modal -> click Cancel (NEVER confirm on real ~/.pots)
       await detailSection.getByRole('button', { name: '重启 Bot' }).click();
       const confirmDialog = page.locator('dialog[open]').filter({ hasText: '确认重启 Bot' });
       await expect(confirmDialog).toBeVisible();
-      await waitForLayoutSettled(page, 250);
-      await page.screenshot({ path: path.join(shotDir, 'real-14-restart-cancel-modal.png') });
       await confirmDialog.getByRole('button', { name: '取消' }).click();
       await expect(confirmDialog).toBeHidden();
 

@@ -69,9 +69,13 @@ export async function launchPotsElectron(options?: LaunchPotsOptions): Promise<P
   }
   delete childEnv.POTS_UI_DEV_SERVER_URL;
   delete childEnv.POTS_UI_LOCAL_HOMES;
-  delete childEnv.POTS_UI_MODE;
+  delete childEnv.POTS_UI_LOCAL_HOST_ALIASES;
+  delete childEnv.POTS_UI_DISPLAY_HOME;
   delete childEnv.POTS_UI_SSH_CONFIG_PATH;
   delete childEnv.POTS_UI_SSH_BIN;
+  delete childEnv.POTS_UI_MODELS_DEV_URL;
+  delete childEnv.POTS_UI_MODELS_DEV_V2_URL;
+  delete childEnv.POTS_UI_DISABLE_REMOTE_PRICING;
 
   Object.assign(childEnv, options?.env ?? {}, {
     POTS_UI_TEST_MODE: '1',
