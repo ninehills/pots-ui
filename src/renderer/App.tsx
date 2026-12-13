@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { extractIpcErrorCode } from '../shared/ipcChannels';
+import { redactText } from '../shared/redact';
+import { StartupGateOverlay } from './components/common/StartupGateOverlay';
 import { ToastContainer } from './components/common/ToastContainer';
 import { BotDetailWorkspace } from './components/detail/BotDetailWorkspace';
 import { ChannelOverviewPanel } from './components/detail/ChannelOverviewPanel';
@@ -10,7 +13,14 @@ import { HostManagerModal } from './components/modals/HostManagerModal';
 import { EmptyClusterGuide } from './components/topology/EmptyClusterGuide';
 import { TopologyCanvas } from './components/topology/TopologyCanvas';
 import { useWindowActivity } from './hooks/useWindowActivity';
-import { potsAdapter } from './services/potsAdapter';
+import {
+  getServerAuthSession,
+  isElectronRuntime,
+  loginServerSession,
+  logoutServerSession,
+  onServerUnauthorized,
+  potsAdapter,
+} from './services/potsAdapter';
 import type {
   AppRuntimeConfig,
   Bot,
@@ -25,6 +35,7 @@ import type {
   PrimaryViewMode,
   SshCandidateHost,
   SshConnectionInput,
+  StartupGateState,
   SubagentFocusIntent,
   ThemeMode,
   ToastMessage,
@@ -47,6 +58,15 @@ interface RefreshClusterOptions {
 
 const FOREGROUND_RESUME_MIN_GAP_MS = 1_500;
 const LOCAL_MUTATION_EVENT_ECHO_WINDOW_MS = 500;
+const STARTUP_BOOTSTRAP_TIMEOUT_MS = 20_000;
+const STARTUP_TOTAL_STEPS = 5;
+
+const EMPTY_GLOBAL_TOKEN_USAGE: TokenUsageMetric = {
+  hourly24h: [],
+  daily7d: [],
+  daily30d: [],
+  byModel: [],
+};
 
 type PendingConfirmAction =
   | { readonly kind: 'restart-bot'; readonly botId: string }
@@ -77,19 +97,22 @@ export function App() {
   const [viewportWidth, setViewportWidth] = useState<number>(() => window.innerWidth);
 
   const [runtimeConfig, setRuntimeConfig] = useState<AppRuntimeConfig | null>(null);
-  const [initialLoaded, setInitialLoaded] = useState(false);
+  const [startupGate, setStartupGate] = useState<StartupGateState>(() => ({
+    kind: 'bootstrapping',
+    attempt: 1,
+    startedAt: Date.now(),
+    stage: isElectronRuntime() ? 'loading-config' : 'probing-session',
+    completedSteps: 0,
+    totalSteps: STARTUP_TOTAL_STEPS,
+  }));
 
   const [hosts, setHosts] = useState<readonly Host[]>([]);
   const [bots, setBots] = useState<readonly Bot[]>([]);
   const [channels, setChannels] = useState<readonly Channel[]>([]);
   const [edges, setEdges] = useState<readonly TopologyEdge[]>([]);
   const [allInterBotMessages, setAllInterBotMessages] = useState<readonly InterBotMessage[]>([]);
-  const [globalTokenUsage, setGlobalTokenUsage] = useState<TokenUsageMetric>({
-    hourly24h: [],
-    daily7d: [],
-    daily30d: [],
-    byModel: [],
-  });
+  const [globalTokenUsage, setGlobalTokenUsage] =
+    useState<TokenUsageMetric>(EMPTY_GLOBAL_TOKEN_USAGE);
   const [sshCandidates, setSshCandidates] = useState<readonly SshCandidateHost[]>([]);
 
   const intentSeqRef = useRef(0);
@@ -126,8 +149,12 @@ export function App() {
   const refreshInFlightPromiseRef = useRef<Promise<void> | null>(null);
   const localMutationInFlightCountRef = useRef(0);
   const lastLocalMutationCompletedAtRef = useRef(0);
-  const initialLoadedRef = useRef(false);
   const lastRefreshAtRef = useRef(0);
+  const bootstrapGenerationRef = useRef(0);
+  const bootstrapRunningRef = useRef(false);
+  const bootstrapAttemptRef = useRef(0);
+  const startupGateRef = useRef<StartupGateState>(startupGate);
+  startupGateRef.current = startupGate;
   const windowActivity = useWindowActivity();
   const windowActivityRef = useRef<WindowActivityState>(windowActivity);
   windowActivityRef.current = windowActivity;
@@ -158,8 +185,277 @@ export function App() {
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
+  const resetClusterMemoryState = useCallback(() => {
+    setRuntimeConfig(null);
+    setHosts([]);
+    setBots([]);
+    setChannels([]);
+    setEdges([]);
+    setAllInterBotMessages([]);
+    setGlobalTokenUsage(EMPTY_GLOBAL_TOKEN_USAGE);
+    setSshCandidates([]);
+    setSelectedBotId(null);
+    setSelectedChannelId(null);
+    setBotDetail(null);
+    setChannelOverview(null);
+    setHostManagerOpen(false);
+    setPendingConfirm(null);
+    setDetailFullWidth(false);
+    setTraceFocusIntent(null);
+    setTraceReturnContext(null);
+    setSubagentFocusIntent(null);
+    setSubagentCameFromLive(false);
+    setMessageFilterIntent(null);
+    setToasts([]);
+  }, []);
+
+  const enterAuthenticatingGate = useCallback(
+    (authError?: string) => {
+      bootstrapGenerationRef.current += 1;
+      bootstrapRunningRef.current = false;
+      resetClusterMemoryState();
+      setStartupGate({
+        kind: 'authenticating',
+        authError,
+        submitting: false,
+      });
+    },
+    [resetClusterMemoryState],
+  );
+
+  const runStartupBootstrap = useCallback(
+    async (options?: { readonly skipSessionProbe?: boolean; readonly incrementAttempt?: boolean }) => {
+      if (bootstrapRunningRef.current) return;
+      const generation = bootstrapGenerationRef.current + 1;
+      bootstrapGenerationRef.current = generation;
+      bootstrapRunningRef.current = true;
+
+      const attempt = options?.incrementAttempt
+        ? bootstrapAttemptRef.current + 1
+        : Math.max(1, bootstrapAttemptRef.current);
+      bootstrapAttemptRef.current = attempt;
+      const startedAt = Date.now();
+      const shouldProbeSession = !isElectronRuntime() && !options?.skipSessionProbe;
+
+      const isCurrent = () => bootstrapGenerationRef.current === generation;
+
+      setStartupGate({
+        kind: 'bootstrapping',
+        attempt,
+        startedAt,
+        stage: shouldProbeSession ? 'probing-session' : 'loading-config',
+        completedSteps: 0,
+        totalSteps: STARTUP_TOTAL_STEPS,
+      });
+
+      let timedOut = false;
+      const timeoutId = window.setTimeout(() => {
+        if (!isCurrent()) return;
+        timedOut = true;
+        bootstrapGenerationRef.current += 1;
+        bootstrapRunningRef.current = false;
+        setStartupGate({
+          kind: 'error',
+          attempt,
+          code: 'ERR_OPS_TIMEOUT',
+          summary: '首轮集群状态拉取超时（>20s）',
+          detail: '请检查后端服务状态或远端 SSH 网络连通性后重试',
+          timedOut: true,
+        });
+      }, STARTUP_BOOTSTRAP_TIMEOUT_MS);
+
+      try {
+        if (shouldProbeSession) {
+          const session = await getServerAuthSession();
+          if (!isCurrent()) return;
+          if (session.authRequired && !session.authenticated) {
+            window.clearTimeout(timeoutId);
+            bootstrapRunningRef.current = false;
+            resetClusterMemoryState();
+            setStartupGate({
+              kind: 'authenticating',
+              submitting: false,
+            });
+            return;
+          }
+        }
+
+        setStartupGate({
+          kind: 'bootstrapping',
+          attempt,
+          startedAt,
+          stage: 'loading-config',
+          completedSteps: 0,
+          totalSteps: STARTUP_TOTAL_STEPS,
+        });
+
+        const cfg = await potsAdapter.getRuntimeConfig();
+        if (!isCurrent()) return;
+
+        let completedSteps = 1;
+        setStartupGate({
+          kind: 'bootstrapping',
+          attempt,
+          startedAt,
+          stage: 'collecting-cluster',
+          completedSteps,
+          totalSteps: STARTUP_TOTAL_STEPS,
+        });
+
+        const markStepDone = () => {
+          if (!isCurrent()) return;
+          completedSteps = Math.min(STARTUP_TOTAL_STEPS, completedSteps + 1);
+          setStartupGate((prev) =>
+            prev.kind === 'bootstrapping' && isCurrent()
+              ? { ...prev, stage: 'collecting-cluster', completedSteps }
+              : prev,
+          );
+        };
+
+        const nonFatalWarnings: string[] = [];
+
+        const runOptionalStep = async <T,>(
+          label: string,
+          task: () => Promise<T>,
+          fallback: T,
+        ): Promise<T> => {
+          try {
+            return await task();
+          } catch (err: unknown) {
+            if (extractIpcErrorCode(err) === 'ERR_UNAUTHORIZED') {
+              throw err;
+            }
+            nonFatalWarnings.push(label);
+            return fallback;
+          } finally {
+            markStepDone();
+          }
+        };
+
+        const [snapshot, interBot, globalTokens, candidates] = await Promise.all([
+          potsAdapter.getClusterSnapshot().then((result) => {
+            markStepDone();
+            return result;
+          }),
+          runOptionalStep('跨 Bot 消息', () => potsAdapter.getAllInterBotMessages(), []),
+          runOptionalStep(
+            '全局 Tokens 统计',
+            () => potsAdapter.getGlobalTokensMetric(),
+            EMPTY_GLOBAL_TOKEN_USAGE,
+          ),
+          runOptionalStep('SSH 候选主机', () => potsAdapter.getSshCandidates(), []),
+        ]);
+
+        if (!isCurrent()) return;
+
+        setStartupGate({
+          kind: 'bootstrapping',
+          attempt,
+          startedAt,
+          stage: 'finalizing',
+          completedSteps: STARTUP_TOTAL_STEPS,
+          totalSteps: STARTUP_TOTAL_STEPS,
+        });
+
+        setRuntimeConfig(cfg);
+        setHosts(snapshot.hosts);
+        setBots(snapshot.bots);
+        setChannels(snapshot.channels);
+        setEdges(snapshot.edges);
+        setAllInterBotMessages(interBot);
+        setGlobalTokenUsage(globalTokens);
+        setSshCandidates(candidates);
+        lastRefreshAtRef.current = Date.now();
+
+        if (nonFatalWarnings.length > 0) {
+          pushToast(
+            'info',
+            '部分附属统计加载降级',
+            `${nonFatalWarnings.join('、')}首轮未返回，已先解锁主拓扑视图`,
+          );
+        }
+
+        setStartupGate({
+          kind: 'ready',
+          readyAt: Date.now(),
+        });
+      } catch (err: unknown) {
+        if (!isCurrent() || timedOut) return;
+        const code = extractIpcErrorCode(err);
+        if (code === 'ERR_UNAUTHORIZED') {
+          resetClusterMemoryState();
+          setStartupGate({
+            kind: 'authenticating',
+            authError: '访问会话未授权或已失效，请输入访问令牌',
+            submitting: false,
+          });
+          return;
+        }
+        setStartupGate({
+          kind: 'error',
+          attempt,
+          code,
+          summary: '无法完成首轮集群状态同步',
+          detail: redactText(formatErrorMessage(err)),
+          timedOut: false,
+        });
+      } finally {
+        window.clearTimeout(timeoutId);
+        if (isCurrent()) {
+          bootstrapRunningRef.current = false;
+        }
+      }
+    },
+    [pushToast, resetClusterMemoryState],
+  );
+
+  const handleRetryStartup = useCallback(() => {
+    if (bootstrapRunningRef.current) return;
+    void runStartupBootstrap({ incrementAttempt: true });
+  }, [runStartupBootstrap]);
+
+  const handleSubmitAuthToken = useCallback(
+    async (token: string) => {
+      const current = startupGateRef.current;
+      if (current.kind !== 'authenticating' || current.submitting) return;
+      setStartupGate({
+        kind: 'authenticating',
+        submitting: true,
+      });
+      try {
+        await loginServerSession(token);
+        bootstrapAttemptRef.current = 1;
+        void runStartupBootstrap({ skipSessionProbe: true });
+      } catch (err: unknown) {
+        const code = extractIpcErrorCode(err);
+        const authError =
+          code === 'ERR_UNAUTHORIZED'
+            ? '访问令牌无效，请检查后重新输入'
+            : redactText(formatErrorMessage(err));
+        setStartupGate({
+          kind: 'authenticating',
+          authError,
+          submitting: false,
+        });
+      }
+    },
+    [runStartupBootstrap],
+  );
+
+  const handleLogout = useCallback(async () => {
+    bootstrapGenerationRef.current += 1;
+    bootstrapRunningRef.current = false;
+    await logoutServerSession().catch(() => undefined);
+    resetClusterMemoryState();
+    setStartupGate({
+      kind: 'authenticating',
+      submitting: false,
+    });
+  }, [resetClusterMemoryState]);
+
   const refreshCluster = useCallback(
     async (silent = false, options?: RefreshClusterOptions) => {
+      if (startupGateRef.current.kind !== 'ready') return;
       while (refreshInFlightRef.current) {
         if (!options?.waitForInFlight) return;
         const pending = refreshInFlightPromiseRef.current;
@@ -167,9 +463,10 @@ export function App() {
         await pending;
       }
 
+      if (startupGateRef.current.kind !== 'ready') return;
       refreshInFlightRef.current = true;
       const run = (async () => {
-        const isFullRefresh = !silent || !initialLoadedRef.current;
+        const isFullRefresh = !silent;
         const includeRuntimeConfig = options?.includeRuntimeConfig ?? isFullRefresh;
         const needsTokensForActiveView =
           viewModeRef.current === 'global-tokens' ||
@@ -187,6 +484,7 @@ export function App() {
             potsAdapter.getAllInterBotMessages(),
             includeSshCandidates ? potsAdapter.getSshCandidates() : Promise.resolve(null),
           ]);
+          if (startupGateRef.current.kind !== 'ready') return;
           if (cfg !== null) {
             setRuntimeConfig(cfg);
           }
@@ -201,15 +499,16 @@ export function App() {
           if (candidates !== null) {
             setSshCandidates(candidates);
           }
-          initialLoadedRef.current = true;
-          setInitialLoaded(true);
           lastRefreshAtRef.current = Date.now();
 
           const currentBotId = selectedBotIdRef.current;
           if (currentBotId && snapshot.bots.some((b) => b.id === currentBotId)) {
             try {
               const updatedDetail = await potsAdapter.getBotDetail(currentBotId);
-              if (selectedBotIdRef.current === currentBotId) {
+              if (
+                startupGateRef.current.kind === 'ready' &&
+                selectedBotIdRef.current === currentBotId
+              ) {
                 setBotDetail(updatedDetail);
               }
             } catch {
@@ -221,7 +520,10 @@ export function App() {
           if (currentChannelId && snapshot.channels.some((c) => c.id === currentChannelId)) {
             try {
               const updatedOverview = await potsAdapter.getChannelOverview(currentChannelId);
-              if (selectedChannelIdRef.current === currentChannelId) {
+              if (
+                startupGateRef.current.kind === 'ready' &&
+                selectedChannelIdRef.current === currentChannelId
+              ) {
                 setChannelOverview(updatedOverview);
               }
             } catch {
@@ -229,6 +531,10 @@ export function App() {
             }
           }
         } catch (err: unknown) {
+          if (extractIpcErrorCode(err) === 'ERR_UNAUTHORIZED') {
+            enterAuthenticatingGate('访问会话已失效，请重新输入访问令牌');
+            return;
+          }
           if (!silent) {
             pushToast('error', '集群数据刷新失败', formatErrorMessage(err));
           }
@@ -241,7 +547,7 @@ export function App() {
       refreshInFlightPromiseRef.current = run;
       await run;
     },
-    [pushToast],
+    [enterAuthenticatingGate, pushToast],
   );
 
   // Suppress redundant full refreshes echoed by main-process EVENT_CLUSTER_UPDATED
@@ -273,15 +579,28 @@ export function App() {
     [refreshCluster],
   );
 
-  useEffect(() => {
-    void refreshCluster(false, {
-      includeRuntimeConfig: true,
-      includeGlobalTokens: true,
-      includeSshCandidates: true,
-    });
-  }, [refreshCluster]);
+  const isStartupReady = startupGate.kind === 'ready';
+  const isStartupLocked = !isStartupReady;
+  const isReadOnly = runtimeConfig?.readOnly === true;
+  const isAuthRequired = !isElectronRuntime() && runtimeConfig?.authRequired === true;
 
   useEffect(() => {
+    void runStartupBootstrap();
+    return () => {
+      bootstrapGenerationRef.current += 1;
+      bootstrapRunningRef.current = false;
+    };
+  }, [runStartupBootstrap]);
+
+  useEffect(() => {
+    return onServerUnauthorized(() => {
+      if (startupGateRef.current.kind === 'authenticating') return;
+      enterAuthenticatingGate('访问会话已失效，请重新输入访问令牌');
+    });
+  }, [enterAuthenticatingGate]);
+
+  useEffect(() => {
+    if (!isStartupReady) return;
     const unsubscribe = potsAdapter.onClusterUpdated?.(() => {
       if (windowActivityRef.current === 'hidden') return;
       if (refreshInFlightRef.current || localMutationInFlightCountRef.current > 0) return;
@@ -293,11 +612,15 @@ export function App() {
     return () => {
       unsubscribe?.();
     };
-  }, [refreshCluster]);
+  }, [isStartupReady, refreshCluster]);
 
   useEffect(() => {
     const prev = prevWindowActivityRef.current;
     prevWindowActivityRef.current = windowActivity;
+
+    if (!isStartupReady) {
+      return;
+    }
 
     if (
       windowActivity === 'active' &&
@@ -322,13 +645,13 @@ export function App() {
     return () => {
       window.clearInterval(timer);
     };
-  }, [refreshCluster, runtimeConfig?.pollIntervalMs, windowActivity]);
+  }, [isStartupReady, refreshCluster, runtimeConfig?.pollIntervalMs, windowActivity]);
 
   const needsGlobalTokensView =
     viewMode === 'global-tokens' || (selectedBotId !== null && activeDetailTab === 'tokens');
 
   useEffect(() => {
-    if (!initialLoaded || !needsGlobalTokensView) return;
+    if (!isStartupReady || !needsGlobalTokensView) return;
     let cancelled = false;
     void potsAdapter
       .getGlobalTokensMetric()
@@ -343,10 +666,10 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [initialLoaded, needsGlobalTokensView]);
+  }, [isStartupReady, needsGlobalTokensView]);
 
   useEffect(() => {
-    if (!initialLoaded || !hostManagerOpen) return;
+    if (!isStartupReady || !hostManagerOpen) return;
     let cancelled = false;
     void potsAdapter
       .getSshCandidates()
@@ -361,7 +684,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [initialLoaded, hostManagerOpen]);
+  }, [isStartupReady, hostManagerOpen]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -394,7 +717,7 @@ export function App() {
         if (!cancelled) setBotDetail(bundle);
       })
       .catch((err: unknown) => {
-        if (!cancelled) {
+        if (!cancelled && extractIpcErrorCode(err) !== 'ERR_UNAUTHORIZED') {
           pushToast('error', '读取 Bot 详情失败', formatErrorMessage(err));
         }
       });
@@ -415,7 +738,7 @@ export function App() {
         if (!cancelled) setChannelOverview(overview);
       })
       .catch((err: unknown) => {
-        if (!cancelled) {
+        if (!cancelled && extractIpcErrorCode(err) !== 'ERR_UNAUTHORIZED') {
           pushToast('error', '读取频道概览失败', formatErrorMessage(err));
         }
       });
@@ -455,7 +778,7 @@ export function App() {
   );
 
   const showEmptyGuide =
-    initialLoaded &&
+    isStartupReady &&
     bots.length === 0 &&
     !hasConfiguredSshHost;
 
@@ -577,6 +900,7 @@ export function App() {
 
   const handleUpdateLocalPotsHomes = useCallback(
     async (homes: readonly string[]) => {
+      if (isReadOnly) return;
       try {
         await runClusterMutation(() => potsAdapter.updateRuntimeConfig({ localPotsHomes: homes }));
         setFitTrigger((n) => n + 1);
@@ -586,10 +910,12 @@ export function App() {
           `已重新扫描 ${homes.length} 个本地目录并同步拓扑状态`,
         );
       } catch (err: unknown) {
-        pushToast('error', '更新本地路径失败', formatErrorMessage(err));
+        if (extractIpcErrorCode(err) !== 'ERR_UNAUTHORIZED') {
+          pushToast('error', '更新本地路径失败', formatErrorMessage(err));
+        }
       }
     },
-    [pushToast, runClusterMutation],
+    [isReadOnly, pushToast, runClusterMutation],
   );
 
   const handleChangeFilters = useCallback(
@@ -711,7 +1037,9 @@ export function App() {
         const toast = buildHostScanToast(result.host, result.scannedBots);
         pushToast(toast.tone, toast.title, toast.description);
       } catch (err: unknown) {
-        pushToast('error', '扫描主机失败', formatErrorMessage(err));
+        if (extractIpcErrorCode(err) !== 'ERR_UNAUTHORIZED') {
+          pushToast('error', '扫描主机失败', formatErrorMessage(err));
+        }
       } finally {
         setScanningHostIds((prev) => {
           const next = new Set(prev);
@@ -726,7 +1054,7 @@ export function App() {
   const handleConfirmAction = useCallback(async () => {
     const action = pendingConfirm;
     setPendingConfirm(null);
-    if (!action) return;
+    if (!action || isReadOnly) return;
 
     if (action.kind === 'restart-bot') {
       const target = bots.find((b) => b.id === action.botId);
@@ -746,7 +1074,9 @@ export function App() {
             : 'control.sock 响应正常，已恢复在线状态',
         );
       } catch (err: unknown) {
-        pushToast('error', `重启 Bot 失败：${target.name}`, formatErrorMessage(err));
+        if (extractIpcErrorCode(err) !== 'ERR_UNAUTHORIZED') {
+          pushToast('error', `重启 Bot 失败：${target.name}`, formatErrorMessage(err));
+        }
       }
       return;
     }
@@ -769,7 +1099,9 @@ export function App() {
           `新 PID ${updatedHost.gateway.pid ?? '-'}，下属 ${updatedBots.length} 个 Bot 已恢复响应`,
         );
       } catch (err: unknown) {
-        pushToast('error', `重启 Gateway 失败：${host.alias}`, formatErrorMessage(err));
+        if (extractIpcErrorCode(err) !== 'ERR_UNAUTHORIZED') {
+          pushToast('error', `重启 Gateway 失败：${host.alias}`, formatErrorMessage(err));
+        }
       } finally {
         setRestartingGatewayHostIds((prev) => {
           const next = new Set(prev);
@@ -791,13 +1123,25 @@ export function App() {
         setFitTrigger((n) => n + 1);
         pushToast('info', `已移除远端主机 ${host.alias}`, '相关 Bot 节点与拓扑连线已同步卸载');
       } catch (err: unknown) {
-        pushToast('error', `移除主机失败：${host.alias}`, formatErrorMessage(err));
+        if (extractIpcErrorCode(err) !== 'ERR_UNAUTHORIZED') {
+          pushToast('error', `移除主机失败：${host.alias}`, formatErrorMessage(err));
+        }
       }
     }
-  }, [bots, handleClearSelection, hosts, pendingConfirm, pushToast, runClusterMutation, selectedBot]);
+  }, [
+    bots,
+    handleClearSelection,
+    hosts,
+    isReadOnly,
+    pendingConfirm,
+    pushToast,
+    runClusterMutation,
+    selectedBot,
+  ]);
 
   const handleAddSshHost = useCallback(
     async (input: SshConnectionInput) => {
+      if (isReadOnly) return;
       const { host, addedBots } = await runClusterMutation(() => potsAdapter.addSshHost(input));
       setViewMode('topology');
       setFitTrigger((n) => n + 1);
@@ -807,7 +1151,7 @@ export function App() {
         `同步发现 ${addedBots.length} 个 Bot (${addedBots.map((b) => b.name).join(', ')})，已更新拓扑画布`,
       );
     },
-    [pushToast, runClusterMutation],
+    [isReadOnly, pushToast, runClusterMutation],
   );
 
   const confirmModalSpec = useMemo(() => {
@@ -866,18 +1210,28 @@ export function App() {
   }, [bots, hosts, pendingConfirm]);
 
   return (
-    <div className="w-full h-full flex flex-col overflow-hidden">
-      <TopBar
-        hosts={hosts}
-        bots={bots}
-        viewMode={viewMode}
-        theme={theme}
-        activeStatusFilter={filters.status}
-        onChangeViewMode={setViewMode}
-        onSelectStatusFilter={handleToggleTopBarStatus}
-        onOpenHostManager={() => setHostManagerOpen(true)}
-        onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
-      />
+    <div className="relative w-full h-full overflow-hidden">
+      <div
+        id="pots-app-shell"
+        data-startup-locked={isStartupLocked ? 'true' : 'false'}
+        inert={isStartupLocked || undefined}
+        aria-hidden={isStartupLocked || undefined}
+        className="w-full h-full flex flex-col overflow-hidden"
+      >
+        <TopBar
+          hosts={hosts}
+          bots={bots}
+          viewMode={viewMode}
+          theme={theme}
+          readOnly={isReadOnly}
+          authRequired={isAuthRequired}
+          activeStatusFilter={filters.status}
+          onChangeViewMode={setViewMode}
+          onSelectStatusFilter={handleToggleTopBarStatus}
+          onOpenHostManager={() => setHostManagerOpen(true)}
+          onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+          onLogout={isAuthRequired ? () => void handleLogout() : undefined}
+        />
 
       <main className="flex-1 min-h-0 flex overflow-hidden">
         <LeftSidebar
@@ -941,6 +1295,7 @@ export function App() {
                 edges={edges}
                 theme={theme}
                 windowActivity={windowActivity}
+                readOnly={isReadOnly}
                 hasRightPanel={hasRightPanel}
                 selectedBotId={selectedBotId}
                 selectedChannelId={selectedChannelId}
@@ -953,11 +1308,15 @@ export function App() {
                 onSelectChannel={handleSelectChannel}
                 onSelectEdge={handleSelectEdge}
                 onClearSelection={handleClearSelection}
-                onRequestRestartBot={(botId) => setPendingConfirm({ kind: 'restart-bot', botId })}
+                onRequestRestartBot={(botId) => {
+                  if (isReadOnly) return;
+                  setPendingConfirm({ kind: 'restart-bot', botId });
+                }}
                 onScanHost={(hostId) => void handleScanHost(hostId)}
-                onRequestRestartGateway={(hostId) =>
-                  setPendingConfirm({ kind: 'restart-gateway', hostId })
-                }
+                onRequestRestartGateway={(hostId) => {
+                  if (isReadOnly) return;
+                  setPendingConfirm({ kind: 'restart-gateway', hostId });
+                }}
               />
             )}
 
@@ -971,6 +1330,7 @@ export function App() {
                 allInterBotMessages={allInterBotMessages}
                 globalTokenUsage={globalTokenUsage}
                 windowActivity={windowActivity}
+                readOnly={isReadOnly}
                 activeTab={activeDetailTab}
                 fullWidth={detailFullWidth}
                 widthPx={detailWidthPx}
@@ -985,7 +1345,10 @@ export function App() {
                   setFitTrigger((n) => n + 1);
                 }}
                 onClose={handleClearSelection}
-                onRequestRestartBot={(botId) => setPendingConfirm({ kind: 'restart-bot', botId })}
+                onRequestRestartBot={(botId) => {
+                  if (isReadOnly) return;
+                  setPendingConfirm({ kind: 'restart-bot', botId });
+                }}
                 onJumpToTrace={handleJumpToTrace}
                 onInspectSubagent={handleInspectSubagent}
                 onReturnFromTrace={handleReturnFromTrace}
@@ -1022,8 +1385,14 @@ export function App() {
         onClose={() => setHostManagerOpen(false)}
         onUpdateLocalPotsHomes={handleUpdateLocalPotsHomes}
         onScanHost={(hostId) => void handleScanHost(hostId)}
-        onRequestRestartGateway={(hostId) => setPendingConfirm({ kind: 'restart-gateway', hostId })}
-        onRequestRemoveHost={(hostId) => setPendingConfirm({ kind: 'remove-host', hostId })}
+        onRequestRestartGateway={(hostId) => {
+          if (isReadOnly) return;
+          setPendingConfirm({ kind: 'restart-gateway', hostId });
+        }}
+        onRequestRemoveHost={(hostId) => {
+          if (isReadOnly) return;
+          setPendingConfirm({ kind: 'remove-host', hostId });
+        }}
         onTestSshConnection={(input) => potsAdapter.testSshConnection(input)}
         onAddSshHost={handleAddSshHost}
       />
@@ -1044,6 +1413,15 @@ export function App() {
         layoutMode={toastLayoutMode}
         sidebarOffsetPx={effectiveSidebarWidthPx}
         onDismiss={dismissToast}
+      />
+      </div>
+
+      <StartupGateOverlay
+        state={startupGate}
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+        onRetry={handleRetryStartup}
+        onSubmitToken={handleSubmitAuthToken}
       />
     </div>
   );

@@ -5,6 +5,7 @@ import {
   Database,
   FolderPlus,
   Loader2,
+  Lock,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -41,6 +42,8 @@ interface HostManagerModalProps {
   readonly onTestSshConnection: (input: SshConnectionInput) => Promise<SshTestResult>;
   readonly onAddSshHost: (input: SshConnectionInput) => Promise<void>;
 }
+
+const READ_ONLY_LOCK_TOOLTIP = '当前实例处于只读锁定模式（POTS_UI_READ_ONLY=1）';
 
 const DEFAULT_FORM: SshConnectionInput = {
   alias: '',
@@ -108,6 +111,7 @@ export function HostManagerModal({
 
   if (!open) return null;
 
+  const isReadOnly = runtimeConfig?.readOnly === true;
   const configuredLocalHomes =
     runtimeConfig && runtimeConfig.localPotsHomes.length > 0
       ? runtimeConfig.localPotsHomes
@@ -115,6 +119,7 @@ export function HostManagerModal({
   const effectiveLocalHomes = runtimeConfig?.effectiveLocalHomes ?? [];
 
   const handleAddLocalHome = async () => {
+    if (isReadOnly) return;
     const trimmed = newHomePath.trim();
     if (!trimmed || savingConfig) return;
     if (configuredLocalHomes.includes(trimmed)) {
@@ -131,7 +136,7 @@ export function HostManagerModal({
   };
 
   const handleRemoveLocalHome = async (targetPath: string) => {
-    if (savingConfig) return;
+    if (isReadOnly || savingConfig) return;
     const remaining = configuredLocalHomes.filter((p) => p !== targetPath);
     setSavingConfig(true);
     try {
@@ -142,6 +147,7 @@ export function HostManagerModal({
   };
 
   const handlePickCandidate = (candidate: SshCandidateHost) => {
+    if (isReadOnly) return;
     setForm({
       alias: candidate.alias,
       host: candidate.host,
@@ -160,7 +166,7 @@ export function HostManagerModal({
     form.alias.trim().length > 0 && form.host.trim().length > 0 && form.user.trim().length > 0;
 
   const handleRunTest = async () => {
-    if (!canTest || testing) return;
+    if (isReadOnly || !canTest || testing) return;
     setTesting(true);
     setTestResult(null);
     setTestError(null);
@@ -175,7 +181,7 @@ export function HostManagerModal({
   };
 
   const handleConfirmAdd = async () => {
-    if (!testResult?.ok || adding) return;
+    if (isReadOnly || !testResult?.ok || adding) return;
     setAdding(true);
     setTestError(null);
     try {
@@ -191,7 +197,7 @@ export function HostManagerModal({
   };
 
   const handleTestExisting = async (host: Host) => {
-    if (!host.sshConfig) return;
+    if (isReadOnly || !host.sshConfig) return;
     setTestingExistingHostId(host.id);
     try {
       const res = await onTestSshConnection({
@@ -261,6 +267,24 @@ export function HostManagerModal({
         </header>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-5">
+          {isReadOnly && (
+            <div
+              data-testid="host-manager-readonly-banner"
+              className="rounded-lg px-3.5 py-2.5 flex items-start gap-2 text-xs leading-5"
+              style={{
+                backgroundColor: 'var(--status-waiting-bg)',
+                border: '1px solid var(--status-waiting)',
+                color: 'var(--status-waiting)',
+              }}
+            >
+              <Lock size={14} className="shrink-0 mt-0.5" aria-hidden="true" />
+              <span>
+                当前控制台处于只读锁定模式（POTS_UI_READ_ONLY=1）：已禁用本地路径变更、SSH
+                连接测试、添加/移除 SSH 主机与重启 Gateway，保留只读重新扫描能力。
+              </span>
+            </div>
+          )}
+
           <section
             className="rounded-lg p-4 space-y-3"
             style={{
@@ -311,10 +335,11 @@ export function HostManagerModal({
                       {configuredLocalHomes.length > 1 && (
                         <button
                           type="button"
-                          disabled={savingConfig}
+                          disabled={savingConfig || isReadOnly}
                           onClick={() => void handleRemoveLocalHome(homePath)}
-                          className="rounded p-1 cursor-pointer hover:opacity-80 disabled:opacity-40"
+                          className="rounded p-1 cursor-pointer hover:opacity-80 disabled:opacity-40 disabled:cursor-not-allowed"
                           style={{ color: 'var(--status-error)' }}
+                          title={isReadOnly ? READ_ONLY_LOCK_TOOLTIP : `移除本地路径 ${homePath}`}
                           aria-label={`移除本地路径 ${homePath}`}
                         >
                           <Trash2 size={12} />
@@ -328,6 +353,7 @@ export function HostManagerModal({
               <div className="flex items-center gap-2 pt-1">
                 <input
                   type="text"
+                  disabled={savingConfig || isReadOnly}
                   value={newHomePath}
                   onChange={(e) => setNewHomePath(e.target.value)}
                   onKeyDown={(e) => {
@@ -337,7 +363,7 @@ export function HostManagerModal({
                     }
                   }}
                   placeholder="添加自定义 $POTS_HOME 目录，例如 ~/.pots-staging"
-                  className="flex-1 rounded-md px-2.5 py-1.5 font-mono-tech text-xs outline-none"
+                  className="flex-1 rounded-md px-2.5 py-1.5 font-mono-tech text-xs outline-none disabled:opacity-50 disabled:cursor-not-allowed"
                   style={{
                     backgroundColor: 'var(--bg-surface-subtle)',
                     border: '1px solid var(--border-default)',
@@ -346,14 +372,15 @@ export function HostManagerModal({
                 />
                 <button
                   type="button"
-                  disabled={!newHomePath.trim() || savingConfig}
+                  disabled={!newHomePath.trim() || savingConfig || isReadOnly}
                   onClick={() => void handleAddLocalHome()}
-                  className="inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-45 shrink-0"
+                  className="inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
                   style={{
                     backgroundColor: 'var(--bg-surface-subtle)',
                     border: '1px solid var(--border-default)',
                     color: 'var(--text-primary)',
                   }}
+                  title={isReadOnly ? READ_ONLY_LOCK_TOOLTIP : undefined}
                 >
                   {savingConfig ? <Loader2 size={12} className="animate-spin" /> : <FolderPlus size={12} />}
                   添加并扫描
@@ -483,14 +510,15 @@ export function HostManagerModal({
                           {host.connectionMode === 'ssh' && (
                             <button
                               type="button"
-                              disabled={testingThis}
+                              disabled={testingThis || isReadOnly}
                               onClick={() => void handleTestExisting(host)}
-                              className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                              className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                               style={{
                                 backgroundColor: 'var(--bg-surface-subtle)',
                                 border: '1px solid var(--border-default)',
                                 color: 'var(--text-primary)',
                               }}
+                              title={isReadOnly ? READ_ONLY_LOCK_TOOLTIP : undefined}
                             >
                               {testingThis ? <Loader2 size={11} className="animate-spin" /> : <Wifi size={11} />}
                               测试连接
@@ -512,8 +540,11 @@ export function HostManagerModal({
                           </button>
                           <button
                             type="button"
-                            disabled={restarting || collection.isError}
-                            onClick={() => onRequestRestartGateway(host.id)}
+                            disabled={restarting || collection.isError || isReadOnly}
+                            onClick={() => {
+                              if (isReadOnly) return;
+                              onRequestRestartGateway(host.id);
+                            }}
                             className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                             style={{
                               backgroundColor: 'var(--bg-surface-subtle)',
@@ -521,9 +552,11 @@ export function HostManagerModal({
                               color: 'var(--text-primary)',
                             }}
                             title={
-                              collection.isError
-                                ? `主机采集失败（${collection.summary}），请先重新扫描或测试连接`
-                                : `重启 ${host.alias} 主机 Gateway`
+                              isReadOnly
+                                ? READ_ONLY_LOCK_TOOLTIP
+                                : collection.isError
+                                  ? `主机采集失败（${collection.summary}），请先重新扫描或测试连接`
+                                  : `重启 ${host.alias} 主机 Gateway`
                             }
                           >
                             {restarting ? <Loader2 size={11} className="animate-spin" /> : <RotateCcw size={11} />}
@@ -532,13 +565,18 @@ export function HostManagerModal({
                           {host.connectionMode === 'ssh' && (
                             <button
                               type="button"
-                              onClick={() => onRequestRemoveHost(host.id)}
-                              className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium cursor-pointer"
+                              disabled={isReadOnly}
+                              onClick={() => {
+                                if (isReadOnly) return;
+                                onRequestRemoveHost(host.id);
+                              }}
+                              className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                               style={{
                                 backgroundColor: 'var(--status-error-bg)',
                                 border: '1px solid var(--status-error)',
                                 color: 'var(--status-error)',
                               }}
+                              title={isReadOnly ? READ_ONLY_LOCK_TOOLTIP : undefined}
                             >
                               <Trash2 size={11} />
                               移除主机
@@ -722,14 +760,16 @@ export function HostManagerModal({
                         <button
                           key={cand.alias}
                           type="button"
+                          disabled={isReadOnly}
                           onClick={() => handlePickCandidate(cand)}
-                          className="rounded-lg p-3 text-left text-xs cursor-pointer transition-colors space-y-1"
+                          className="rounded-lg p-3 text-left text-xs cursor-pointer transition-colors space-y-1 disabled:opacity-55 disabled:cursor-not-allowed"
                           style={{
                             backgroundColor: picked ? 'var(--accent-subtle)' : 'var(--bg-surface-subtle)',
                             border: picked
                               ? '1px solid var(--accent-primary)'
                               : '1px solid var(--border-subtle)',
                           }}
+                          title={isReadOnly ? READ_ONLY_LOCK_TOOLTIP : undefined}
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-mono-tech font-semibold" style={{ color: 'var(--text-primary)' }}>
@@ -760,6 +800,7 @@ export function HostManagerModal({
                 </span>
                 <input
                   type="text"
+                  disabled={isReadOnly}
                   value={form.alias}
                   onChange={(e) => {
                     setForm({ ...form, alias: e.target.value });
@@ -767,7 +808,7 @@ export function HostManagerModal({
                     setTestError(null);
                   }}
                   placeholder="例如 hk-prod"
-                  className="w-full rounded-md px-2.5 py-1.5 font-mono-tech text-xs outline-none"
+                  className="w-full rounded-md px-2.5 py-1.5 font-mono-tech text-xs outline-none disabled:opacity-50 disabled:cursor-not-allowed"
                   style={{
                     backgroundColor: 'var(--bg-surface-subtle)',
                     border: '1px solid var(--border-default)',
@@ -782,6 +823,7 @@ export function HostManagerModal({
                 </span>
                 <input
                   type="text"
+                  disabled={isReadOnly}
                   value={form.host}
                   onChange={(e) => {
                     setForm({ ...form, host: e.target.value });
@@ -789,7 +831,7 @@ export function HostManagerModal({
                     setTestError(null);
                   }}
                   placeholder="198.51.100.12"
-                  className="w-full rounded-md px-2.5 py-1.5 font-mono-tech text-xs outline-none"
+                  className="w-full rounded-md px-2.5 py-1.5 font-mono-tech text-xs outline-none disabled:opacity-50 disabled:cursor-not-allowed"
                   style={{
                     backgroundColor: 'var(--bg-surface-subtle)',
                     border: '1px solid var(--border-default)',
@@ -804,13 +846,14 @@ export function HostManagerModal({
                 </span>
                 <input
                   type="number"
+                  disabled={isReadOnly}
                   value={form.port}
                   onChange={(e) => {
                     setForm({ ...form, port: Number(e.target.value) || 22 });
                     setTestResult(null);
                     setTestError(null);
                   }}
-                  className="w-full rounded-md px-2.5 py-1.5 font-mono-tech text-xs outline-none"
+                  className="w-full rounded-md px-2.5 py-1.5 font-mono-tech text-xs outline-none disabled:opacity-50 disabled:cursor-not-allowed"
                   style={{
                     backgroundColor: 'var(--bg-surface-subtle)',
                     border: '1px solid var(--border-default)',
@@ -825,6 +868,7 @@ export function HostManagerModal({
                 </span>
                 <input
                   type="text"
+                  disabled={isReadOnly}
                   value={form.user}
                   onChange={(e) => {
                     setForm({ ...form, user: e.target.value });
@@ -832,7 +876,7 @@ export function HostManagerModal({
                     setTestError(null);
                   }}
                   placeholder="ops"
-                  className="w-full rounded-md px-2.5 py-1.5 font-mono-tech text-xs outline-none"
+                  className="w-full rounded-md px-2.5 py-1.5 font-mono-tech text-xs outline-none disabled:opacity-50 disabled:cursor-not-allowed"
                   style={{
                     backgroundColor: 'var(--bg-surface-subtle)',
                     border: '1px solid var(--border-default)',
@@ -846,6 +890,7 @@ export function HostManagerModal({
                   认证方式（不采集明文密码）
                 </span>
                 <select
+                  disabled={isReadOnly}
                   value={form.authMethod}
                   onChange={(e) => {
                     const val = e.target.value;
@@ -858,7 +903,7 @@ export function HostManagerModal({
                       setTestError(null);
                     }
                   }}
-                  className="w-full rounded-md px-2.5 py-1.5 text-xs outline-none"
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs outline-none disabled:opacity-50 disabled:cursor-not-allowed"
                   style={{
                     backgroundColor: 'var(--bg-surface-subtle)',
                     border: '1px solid var(--border-default)',
@@ -876,6 +921,7 @@ export function HostManagerModal({
                 </span>
                 <input
                   type="text"
+                  disabled={isReadOnly}
                   value={form.potsHome}
                   onChange={(e) => {
                     setForm({ ...form, potsHome: e.target.value });
@@ -883,7 +929,7 @@ export function HostManagerModal({
                     setTestError(null);
                   }}
                   placeholder="~/.pots"
-                  className="w-full rounded-md px-2.5 py-1.5 font-mono-tech text-xs outline-none"
+                  className="w-full rounded-md px-2.5 py-1.5 font-mono-tech text-xs outline-none disabled:opacity-50 disabled:cursor-not-allowed"
                   style={{
                     backgroundColor: 'var(--bg-surface-subtle)',
                     border: '1px solid var(--border-default)',
@@ -899,10 +945,11 @@ export function HostManagerModal({
                   </span>
                   <input
                     type="text"
+                    disabled={isReadOnly}
                     value={form.identityFile ?? ''}
                     onChange={(e) => setForm({ ...form, identityFile: e.target.value })}
                     placeholder="~/.ssh/id_ed25519"
-                    className="w-full rounded-md px-2.5 py-1.5 font-mono-tech text-xs outline-none"
+                    className="w-full rounded-md px-2.5 py-1.5 font-mono-tech text-xs outline-none disabled:opacity-50 disabled:cursor-not-allowed"
                     style={{
                       backgroundColor: 'var(--bg-surface-subtle)',
                       border: '1px solid var(--border-default)',
@@ -970,27 +1017,29 @@ export function HostManagerModal({
               <div className="flex items-center justify-end gap-2 pt-1">
                 <button
                   type="button"
-                  disabled={!canTest || testing}
+                  disabled={!canTest || testing || isReadOnly}
                   onClick={() => void handleRunTest()}
-                  className="inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   style={{
                     backgroundColor: 'var(--bg-surface-subtle)',
                     border: '1px solid var(--border-default)',
                     color: 'var(--text-primary)',
                   }}
+                  title={isReadOnly ? READ_ONLY_LOCK_TOOLTIP : undefined}
                 >
                   {testing ? <Loader2 size={13} className="animate-spin" /> : <Terminal size={13} />}
                   {testing ? '正在探测 SSH 与远端 Gateway...' : '测试连接'}
                 </button>
                 <button
                   type="button"
-                  disabled={!testResult?.ok || adding}
+                  disabled={!testResult?.ok || adding || isReadOnly}
                   onClick={() => void handleConfirmAdd()}
-                  className="inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-45"
+                  className="inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   style={{
                     backgroundColor: 'var(--accent-primary)',
                     color: '#FFFFFF',
                   }}
+                  title={isReadOnly ? READ_ONLY_LOCK_TOOLTIP : undefined}
                 >
                   {adding && <Loader2 size={13} className="animate-spin" />}
                   确认添加并同步拓扑

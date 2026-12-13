@@ -16,6 +16,7 @@ export interface BotCardNodeData extends Record<string, unknown> {
   readonly selected: boolean;
   readonly previewHighlighted?: boolean;
   readonly dimmed: boolean;
+  readonly readOnly: boolean;
   readonly onRequestRestartBot: (botId: string) => void;
 }
 
@@ -33,7 +34,7 @@ function deriveErrorBadgeText(statusReason?: string): string {
 }
 
 export const BotCardNode = memo(function BotCardNode({ data }: NodeProps<BotCardFlowNode>) {
-  const { bot, selected, previewHighlighted = false, dimmed, onRequestRestartBot } = data;
+  const { bot, selected, previewHighlighted = false, dimmed, readOnly, onRequestRestartBot } = data;
   const { ratio: ctxRatio, percentRounded, barColor: ctxBarColor } = getContextUsageMetrics(
     bot.context.usedTokens,
     bot.context.windowTokens,
@@ -106,18 +107,23 @@ export const BotCardNode = memo(function BotCardNode({ data }: NodeProps<BotCard
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            disabled={bot.status === 'restarting'}
+            disabled={bot.status === 'restarting' || readOnly}
             onClick={(e) => {
               e.stopPropagation();
+              if (readOnly) return;
               onRequestRestartBot(bot.id);
             }}
-            className="hidden group-hover:inline-flex focus:inline-flex transition-opacity rounded p-1 cursor-pointer disabled:opacity-40"
+            className="hidden group-hover:inline-flex focus:inline-flex transition-opacity rounded p-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             style={{
               backgroundColor: 'var(--bg-surface-subtle)',
               border: '1px solid var(--border-subtle)',
               color: 'var(--text-secondary)',
             }}
-            title={`重启 Bot: ${bot.name}`}
+            title={
+              readOnly
+                ? '当前实例处于只读锁定模式（POTS_UI_READ_ONLY=1）'
+                : `重启 Bot: ${bot.name}`
+            }
             aria-label={`重启 Bot ${bot.name}`}
           >
             <RotateCcw size={11} />

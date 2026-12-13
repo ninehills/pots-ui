@@ -8,6 +8,7 @@ export interface HostGroupNodeData extends Record<string, unknown> {
   readonly host: Host;
   readonly botCount: number;
   readonly dimmed: boolean;
+  readonly readOnly: boolean;
   readonly scanning: boolean;
   readonly restartingGateway: boolean;
   readonly onScanHost: (hostId: string) => void;
@@ -17,7 +18,16 @@ export interface HostGroupNodeData extends Record<string, unknown> {
 export type HostGroupFlowNode = Node<HostGroupNodeData, 'hostGroup'>;
 
 export const HostGroupNode = memo(function HostGroupNode({ data }: NodeProps<HostGroupFlowNode>) {
-  const { host, botCount, dimmed, scanning, restartingGateway, onScanHost, onRestartGateway } = data;
+  const {
+    host,
+    botCount,
+    dimmed,
+    readOnly,
+    scanning,
+    restartingGateway,
+    onScanHost,
+    onRestartGateway,
+  } = data;
   const isLocal = host.connectionMode === 'local';
   const addressPart = isLocal
     ? host.potsHome
@@ -58,10 +68,12 @@ export const HostGroupNode = memo(function HostGroupNode({ data }: NodeProps<Hos
     statusLabel = gatewayStoppedText;
   }
 
-  const restartDisabled = restartingGateway || collection.isError;
-  const restartTitle = collection.isError
-    ? `主机采集失败（${collection.summary}），暂不可重启 Gateway，请先点击「扫描」重试`
-    : `重启 ${host.alias} 主机 Gateway`;
+  const restartDisabled = restartingGateway || collection.isError || readOnly;
+  const restartTitle = readOnly
+    ? '当前实例处于只读锁定模式（POTS_UI_READ_ONLY=1）'
+    : collection.isError
+      ? `主机采集失败（${collection.summary}），暂不可重启 Gateway，请先点击「扫描」重试`
+      : `重启 ${host.alias} 主机 Gateway`;
 
   return (
     <div
@@ -173,6 +185,7 @@ export const HostGroupNode = memo(function HostGroupNode({ data }: NodeProps<Hos
             disabled={restartDisabled}
             onClick={(e) => {
               e.stopPropagation();
+              if (readOnly) return;
               onRestartGateway(host.id);
             }}
             className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"

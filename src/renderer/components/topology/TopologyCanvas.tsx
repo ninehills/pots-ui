@@ -66,6 +66,7 @@ interface TopologyCanvasProps {
   readonly edges: readonly TopologyEdge[];
   readonly theme: ThemeMode;
   readonly windowActivity: WindowActivityState;
+  readonly readOnly: boolean;
   readonly hasRightPanel: boolean;
   readonly selectedBotId: string | null;
   readonly selectedChannelId: string | null;
@@ -299,6 +300,7 @@ function TopologyCanvasInner({
   edges,
   theme,
   windowActivity,
+  readOnly,
   hasRightPanel,
   selectedBotId,
   selectedChannelId,
@@ -569,6 +571,7 @@ function TopologyCanvasInner({
           host,
           botCount: hostBots.length,
           dimmed: isFocusMode && !anyMatched,
+          readOnly,
           scanning: scanningHostIds.has(host.id),
           restartingGateway: restartingGatewayHostIds.has(host.id),
           onScanHost,
@@ -598,6 +601,7 @@ function TopologyCanvasInner({
           selected: selectedBotId === bot.id,
           previewHighlighted: previewBotIds.has(bot.id),
           dimmed: isFocusMode && !matchedBotIds.has(bot.id),
+          readOnly,
           onRequestRestartBot,
         },
       });
@@ -620,6 +624,7 @@ function TopologyCanvasInner({
     onScanHost,
     previewBotIds,
     previewChannelIds,
+    readOnly,
     restartingGatewayHostIds,
     scanningHostIds,
     selectedBotId,

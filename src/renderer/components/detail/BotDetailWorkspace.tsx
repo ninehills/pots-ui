@@ -39,6 +39,7 @@ interface BotDetailWorkspaceProps {
   readonly allInterBotMessages: readonly InterBotMessage[];
   readonly globalTokenUsage: TokenUsageMetric;
   readonly windowActivity: WindowActivityState;
+  readonly readOnly: boolean;
   readonly activeTab: DetailTabKey;
   readonly fullWidth: boolean;
   readonly widthPx: number;
@@ -89,6 +90,7 @@ export function BotDetailWorkspace({
   allInterBotMessages,
   globalTokenUsage,
   windowActivity,
+  readOnly,
   activeTab,
   fullWidth,
   widthPx,
@@ -157,14 +159,23 @@ export function BotDetailWorkspace({
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              disabled={isRestarting}
-              onClick={() => onRequestRestartBot(bot.id)}
-              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer disabled:opacity-50"
+              disabled={isRestarting || readOnly}
+              onClick={() => {
+                if (readOnly) return;
+                onRequestRestartBot(bot.id);
+              }}
+              data-testid="detail-restart-bot-button"
+              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               style={{
                 backgroundColor: 'var(--bg-surface-subtle)',
                 border: '1px solid var(--border-default)',
                 color: 'var(--text-primary)',
               }}
+              title={
+                readOnly
+                  ? '当前实例处于只读锁定模式（POTS_UI_READ_ONLY=1）'
+                  : `重启 Bot: ${bot.name}`
+              }
             >
               {isRestarting ? <Loader2 size={13} className="animate-spin" /> : <RotateCcw size={13} />}
               {isRestarting ? '重启中...' : '重启 Bot'}
