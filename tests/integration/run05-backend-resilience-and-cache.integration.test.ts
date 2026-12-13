@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -902,5 +903,187 @@ describe('run05-backend-resilience-and-cache integration', () => {
     expect(weirdNodeRes.host.collectionError?.detail).not.toContain('"');
 
     service.dispose();
+  });
+
+  it('handles >128KB stdin payload without uncaught EPIPE when SSH exits immediately (255 and 126)', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pots-run05-epipe-'));
+    tempDirs.push(tmpRoot);
+
+    const incompressibleCatalog: Record<string, ModelPriceEntry> = {};
+    for (let i = 0; i < 2400; i += 1) {
+      const digest = crypto.createHash('sha256').update(`epipe-model-${i}`).digest('hex');
+      const key = `provider-${i % 7}/${digest}-${i}`;
+      incompressibleCatalog[key] = {
+        canonicalId: key,
+        inputPerMillionUsd: 1 + (i % 13) * 0.17,
+        outputPerMillionUsd: 4 + (i % 19) * 0.23,
+        cacheReadPerMillionUsd: 0.1 + (i % 11) * 0.03,
+        cacheWritePerMillionUsd: 1.2 + (i % 5) * 0.19,
+        source: 'models_dev',
+      };
+    }
+
+    const oversizedScript = await buildRemoteBootstrapScript({
+      op: 'snapshot',
+      hostId: 'ssh-epipe-probe',
+      potsHome: path.join(tmpRoot, '.pots'),
+      pricingOverrides: incompressibleCatalog,
+    });
+    expect(Buffer.byteLength(oversizedScript, 'utf8')).toBeGreaterThan(128 * 1024);
+
+    const mockAuthExitScript = path.join(tmpRoot, 'mock-ssh-exit-255.sh');
+    fs.writeFileSync(
+      mockAuthExitScript,
+      [
+        '#!/bin/sh',
+        'echo "Permission denied (publickey) for /Users/privateuser/.ssh/id_ed25519 token=sk-proj-epipesecret12345678901234567890" >&2',
+        'exit 255',
+      ].join('\n'),
+      { encoding: 'utf8', mode: 0o755 },
+    );
+
+    const mockExec126Script = path.join(tmpRoot, 'mock-ssh-exit-126.sh');
+    fs.writeFileSync(
+      mockExec126Script,
+      [
+        '#!/bin/sh',
+        'echo "sh: /Users/privateuser/.pots/bin/pots: cannot execute token=ghp_epipesecret987654321098765432109876" >&2',
+        'exit 126',
+      ].join('\n'),
+      { encoding: 'utf8', mode: 0o755 },
+    );
+
+    const uncaughtErrors: Error[] = [];
+    const onUncaughtException = (error: Error): void => {
+      uncaughtErrors.push(error);
+    };
+    process.on('uncaughtException', onUncaughtException);
+
+    try {
+      const baseRecord = {
+        id: 'ssh-epipe-host',
+        alias: 'epipe-host',
+        host: '198.51.100.99',
+        port: 22,
+        user: 'ops',
+        authMethod: 'ssh-agent' as const,
+        potsHome: path.join(tmpRoot, '.pots'),
+        fromSshConfig: false,
+      };
+      const baseInput = {
+        alias: baseRecord.alias,
+        host: baseRecord.host,
+        port: baseRecord.port,
+        user: baseRecord.user,
+        authMethod: baseRecord.authMethod,
+        potsHome: baseRecord.potsHome,
+        fromSshConfig: baseRecord.fromSshConfig,
+      };
+
+      const authContext = {
+        env: { ...process.env, POTS_UI_SSH_BIN: mockAuthExitScript },
+        homeDir: tmpRoot,
+        timeoutMs: 5_000,
+        pricingCatalog: incompressibleCatalog,
+      };
+      const exec126Context = {
+        env: { ...process.env, POTS_UI_SSH_BIN: mockExec126Script },
+        homeDir: tmpRoot,
+        timeoutMs: 5_000,
+        pricingCatalog: incompressibleCatalog,
+      };
+
+      // 并发压力测试：同时触发多路 exit 255 / exit 126 采集与连通性探测
+      const [concurrentAuth, concurrentExec126, concurrentTests] = await Promise.all([
+        Promise.all(
+          Array.from({ length: 6 }, () =>
+            collectSshHostSnapshot({
+              record: baseRecord,
+              context: authContext,
+              allocateBotId: (_h, f) => f,
+              now: Date.now(),
+            }),
+          ),
+        ),
+        Promise.all(
+          Array.from({ length: 6 }, () =>
+            collectSshHostSnapshot({
+              record: baseRecord,
+              context: exec126Context,
+              allocateBotId: (_h, f) => f,
+              now: Date.now(),
+            }),
+          ),
+        ),
+        Promise.all(
+          Array.from({ length: 4 }, (_, idx) =>
+            testSshConnection({
+              input: baseInput,
+              context: idx % 2 === 0 ? authContext : exec126Context,
+            }),
+          ),
+        ),
+      ]);
+
+      // 串行连续回归
+      const serialAuth = [];
+      const serialExec126 = [];
+      for (let i = 0; i < 4; i += 1) {
+        serialAuth.push(
+          await collectSshHostSnapshot({
+            record: baseRecord,
+            context: authContext,
+            allocateBotId: (_h, f) => f,
+            now: Date.now(),
+          }),
+        );
+        serialExec126.push(
+          await collectSshHostSnapshot({
+            record: baseRecord,
+            context: exec126Context,
+            allocateBotId: (_h, f) => f,
+            now: Date.now(),
+          }),
+        );
+      }
+
+      // 等待事件循环中残留的流回调排空
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      expect(uncaughtErrors).toHaveLength(0);
+
+      for (const res of [...concurrentAuth, ...serialAuth]) {
+        expect(res.host.collectionStatus).toBe('error');
+        expect(res.host.collectionError?.code).toBe('ERR_SSH_AUTH');
+        const detail = res.host.collectionError?.detail ?? '';
+        expect(detail.length).toBeGreaterThan(0);
+        expect(detail.length).toBeLessThanOrEqual(200);
+        expect(detail).not.toContain('sk-proj-epipesecret12345678901234567890');
+        expect(detail).not.toContain('/Users/privateuser');
+      }
+
+      for (const res of [...concurrentExec126, ...serialExec126]) {
+        expect(res.host.collectionStatus).toBe('error');
+        expect(res.host.collectionError?.code).toBe('ERR_SSH_EXEC');
+        const detail = res.host.collectionError?.detail ?? '';
+        expect(detail.length).toBeGreaterThan(0);
+        expect(detail.length).toBeLessThanOrEqual(200);
+        expect(detail).not.toContain('ghp_epipesecret987654321098765432109876');
+        expect(detail).not.toContain('/Users/privateuser');
+      }
+
+      for (const testRes of concurrentTests) {
+        expect(testRes.ok).toBe(false);
+        expect(testRes.steps[0]?.status).toBe('error');
+        const detail = testRes.steps[0]?.detail ?? '';
+        expect(detail.length).toBeGreaterThan(0);
+        expect(detail.length).toBeLessThanOrEqual(200);
+        expect(detail).not.toContain('sk-proj-epipesecret12345678901234567890');
+        expect(detail).not.toContain('ghp_epipesecret987654321098765432109876');
+        expect(detail).not.toContain('/Users/privateuser');
+      }
+    } finally {
+      process.off('uncaughtException', onUncaughtException);
+    }
   });
 });

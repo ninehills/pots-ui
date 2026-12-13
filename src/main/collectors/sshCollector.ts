@@ -344,11 +344,30 @@ function executeSshScript(params: {
     const stderrChunks: Buffer[] = [];
     let timedOut = false;
     let finished = false;
+    let killTimer: NodeJS.Timeout | undefined;
+
+    const destroyStdinSafely = (): void => {
+      if (!child.stdin.destroyed) {
+        child.stdin.destroy();
+      }
+    };
+
+    const handleStreamError = (error: NodeJS.ErrnoException): void => {
+      if (error.code === 'EPIPE' || error.code === 'ERR_STREAM_DESTROYED') {
+        return;
+      }
+      stderrChunks.push(Buffer.from(error.message, 'utf8'));
+    };
 
     const finish = (exitCode: number | null): void => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
+      if (killTimer !== undefined) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+      destroyStdinSafely();
       resolve({
         exitCode,
         stdout: Buffer.concat(stdoutChunks).toString('utf8'),
@@ -360,15 +379,20 @@ function executeSshScript(params: {
 
     const timer = setTimeout(() => {
       timedOut = true;
+      destroyStdinSafely();
       child.kill('SIGTERM');
-      setTimeout(() => {
+      killTimer = setTimeout(() => {
         if (!finished) {
+          destroyStdinSafely();
           child.kill('SIGKILL');
           finish(null);
         }
       }, 300);
     }, params.context.timeoutMs);
 
+    child.stdin.on('error', handleStreamError);
+    child.stdout.on('error', handleStreamError);
+    child.stderr.on('error', handleStreamError);
     child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
     child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
     child.on('error', (error) => {
@@ -379,8 +403,15 @@ function executeSshScript(params: {
       finish(code);
     });
 
-    child.stdin.write(params.script);
-    child.stdin.end();
+    if (!child.stdin.destroyed) {
+      try {
+        child.stdin.end(params.script);
+      } catch (error) {
+        handleStreamError(
+          error instanceof Error ? (error as NodeJS.ErrnoException) : new Error(String(error)),
+        );
+      }
+    }
   });
 }
 
