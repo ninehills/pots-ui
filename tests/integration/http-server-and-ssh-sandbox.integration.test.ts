@@ -1,4 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -785,5 +787,185 @@ describe('http-server-and-ssh-sandbox integration', () => {
     // Dispose cleans up sandbox completely
     service.dispose();
     expect(fs.existsSync(sandboxDir)).toBe(false);
+  });
+
+  it('closes TCP connection on oversized multi-chunk body, revokes SSE on logout, and closes idle keep-alive promptly', async () => {
+    const fixture = await createPotsFixture({ prefix: 'pots-http-r2-', withGateway: false });
+    fixtures.push(fixture);
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pots-http-r2-'));
+    tempDirs.push(tmpRoot);
+    const userDataDir = path.join(tmpRoot, 'user-data');
+    fs.mkdirSync(userDataDir, { recursive: true });
+
+    const secretToken = 'run06-r2-secret-token-abcdef';
+    const handle = createPotsHttpServer({
+      host: '127.0.0.1',
+      port: 0,
+      userDataDir,
+      homeDir: tmpRoot,
+      loginFailureDelayMs: 10,
+      env: {
+        ...process.env,
+        POTS_UI_LOCAL_HOMES: fixture.potsHome,
+        POTS_UI_USER_DATA_DIR: userDataDir,
+        POTS_UI_AUTH_TOKEN: secretToken,
+        POTS_UI_DISABLE_REMOTE_PRICING: '1',
+        POTS_UI_TEST_MODE: '1',
+        POTS_UI_PROTECT_REAL_HOME: '1',
+      },
+    });
+    servers.push(handle);
+    const { port, url } = await handle.listen();
+
+    // BLK-01: 500 KB multi-chunk body must return 400 + Connection: close and close socket
+    const oversizedOutcome = await new Promise<{ readonly responseText: string; readonly closedByServer: boolean }>(
+      (resolve, reject) => {
+        const body = 'A'.repeat(500_000);
+        const sock = net.connect(port, '127.0.0.1', () => {
+          sock.write(
+            `POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: keep-alive\r\n\r\n` +
+              body,
+          );
+        });
+        let responseText = '';
+        let closedByServer = false;
+        const timer = setTimeout(() => {
+          sock.destroy();
+          resolve({ responseText, closedByServer });
+        }, 1500);
+        sock.on('data', (chunk) => {
+          responseText += chunk.toString('utf8');
+        });
+        sock.on('close', () => {
+          closedByServer = true;
+          clearTimeout(timer);
+          resolve({ responseText, closedByServer });
+        });
+        sock.on('error', (err) => {
+          // ECONNRESET / EPIPE after server destroys socket on oversized upload is expected
+          if (responseText.includes('ERR_INVALID_INPUT')) {
+            closedByServer = true;
+            clearTimeout(timer);
+            resolve({ responseText, closedByServer });
+            return;
+          }
+          clearTimeout(timer);
+          reject(err);
+        });
+      },
+    );
+    expect(oversizedOutcome.responseText).toContain('400 Bad Request');
+    expect(oversizedOutcome.responseText).toContain('ERR_INVALID_INPUT');
+    expect(oversizedOutcome.responseText.toLowerCase()).toContain('connection: close');
+    expect(oversizedOutcome.closedByServer).toBe(true);
+
+    // BLK-02: Logout immediately terminates bound SSE stream
+    const loginRes = await fetch(`${url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: secretToken }),
+    });
+    expect(loginRes.status).toBe(200);
+    const cookiePair = extractCookiePair(loginRes.headers.get('set-cookie'));
+
+    const sseRes = await fetch(`${url}/api/events`, {
+      headers: { Cookie: cookiePair },
+    });
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body!.getReader();
+    const firstChunk = await reader.read();
+    expect(firstChunk.done).toBe(false);
+
+    const logoutRes = await fetch(`${url}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: cookiePair },
+    });
+    expect(logoutRes.status).toBe(200);
+
+    handle.broadcastClusterEvent({ updatedAt: Date.now(), reason: 'scan' });
+    const afterLogout = await reader.read();
+    expect(afterLogout.done).toBe(true);
+
+    // NB-02: Server close must not block on idle Keep-Alive sockets
+    const idleSock = net.connect(port, '127.0.0.1', () => {
+      idleSock.write('GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n');
+    });
+    await new Promise<void>((resolve) => {
+      idleSock.once('data', () => resolve());
+    });
+    const closeStart = Date.now();
+    await handle.close();
+    servers.pop();
+    expect(Date.now() - closeStart).toBeLessThan(500);
+    idleSock.destroy();
+  });
+
+  it('generates fallback sandbox config for default OpenSSH keys without config and rewrites quoted ~/.ssh paths', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pots-ssh-fallback-'));
+    tempDirs.push(tmpRoot);
+
+    // Case 1: No config file at all, only read-only id_ed25519
+    const noConfigDir = path.join(tmpRoot, 'ssh-no-config');
+    fs.mkdirSync(noConfigDir, { recursive: true });
+    const keyFile = path.join(noConfigDir, 'id_ed25519');
+    fs.writeFileSync(keyFile, 'FAKE-KEY-NO-CONFIG\n', { mode: 0o444 });
+    fs.chmodSync(noConfigDir, 0o500);
+    chmodRestore.push(
+      { filePath: noConfigDir, mode: 0o700 },
+      { filePath: keyFile, mode: 0o600 },
+    );
+
+    const noCfgService = new PotsBackendService({
+      userDataDir: path.join(tmpRoot, 'ud-1'),
+      homeDir: tmpRoot,
+      env: {
+        ...process.env,
+        POTS_UI_SSH_DIR: noConfigDir,
+        POTS_UI_DISABLE_REMOTE_PRICING: '1',
+        POTS_UI_TEST_MODE: '1',
+      },
+    });
+    const preparedNoCfg = noCfgService.getSshSandbox().prepare();
+    expect(preparedNoCfg.active).toBe(true);
+    expect(preparedNoCfg.effectiveConfigPath).toBeDefined();
+    expect(fs.existsSync(preparedNoCfg.effectiveConfigPath!)).toBe(true);
+    const minimalCfgText = fs.readFileSync(preparedNoCfg.effectiveConfigPath!, 'utf8');
+    expect(minimalCfgText).toContain(`IdentityFile ${preparedNoCfg.sandboxDir}/id_ed25519`);
+
+    if (fs.existsSync('/usr/bin/ssh')) {
+      const sshG = execFileSync(
+        '/usr/bin/ssh',
+        ['-G', '-F', preparedNoCfg.effectiveConfigPath!, 'deploy@198.51.100.20'],
+        { encoding: 'utf8' },
+      );
+      expect(sshG).toContain(`identityfile ${preparedNoCfg.sandboxDir}/id_ed25519`);
+    }
+    noCfgService.dispose();
+
+    // Case 2: Quoted IdentityFile "~/.ssh/id_ed25519"
+    const quotedDir = path.join(tmpRoot, 'ssh-quoted');
+    fs.mkdirSync(quotedDir, { recursive: true });
+    fs.writeFileSync(path.join(quotedDir, 'id_ed25519'), 'FAKE-KEY-QUOTED\n', { mode: 0o600 });
+    fs.writeFileSync(
+      path.join(quotedDir, 'config'),
+      ['Host quoted-host', '  HostName 198.51.100.30', '  IdentityFile "~/.ssh/id_ed25519"'].join('\n') + '\n',
+      { mode: 0o600 },
+    );
+    const quotedService = new PotsBackendService({
+      userDataDir: path.join(tmpRoot, 'ud-2'),
+      homeDir: tmpRoot,
+      env: {
+        ...process.env,
+        POTS_UI_SSH_DIR: quotedDir,
+        POTS_UI_DISABLE_REMOTE_PRICING: '1',
+        POTS_UI_TEST_MODE: '1',
+      },
+    });
+    const preparedQuoted = quotedService.getSshSandbox().prepare();
+    const quotedCfgText = fs.readFileSync(preparedQuoted.effectiveConfigPath!, 'utf8');
+    expect(quotedCfgText).toContain(`IdentityFile "${preparedQuoted.sandboxDir}/id_ed25519"`);
+    const candidates = await quotedService.getSshCandidates();
+    expect(candidates.find((c) => c.alias === 'quoted-host')?.identityFile).toBe('~/.ssh/id_ed25519');
+    quotedService.dispose();
   });
 });

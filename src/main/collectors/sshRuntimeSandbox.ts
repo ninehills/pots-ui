@@ -6,8 +6,15 @@ import { expandLocalHome, safeRealpath } from '../safetyGuard.js';
 const MAX_SANDBOX_SCAN_DEPTH = 3;
 const MAX_SANDBOX_FILE_BYTES = 1_048_576;
 const IGNORE_UNKNOWN_DIRECTIVE = 'IgnoreUnknown UseKeychain,AddKeysToAgent';
+const DEFAULT_OPENSSH_KEY_NAMES: readonly string[] = [
+  'id_ed25519',
+  'id_ed25519_sk',
+  'id_ecdsa',
+  'id_ecdsa_sk',
+  'id_rsa',
+];
 const HOST_SSH_ABS_PATH_PATTERN = /(?:\/Users\/|\/home\/)[^/\s"']+\/\.ssh(\/[^\s"']*)?/g;
-const TILDE_SSH_PATH_PATTERN = /(^|[\s=])~\/\.ssh(\/[^\s"']*)?/g;
+const TILDE_SSH_PATH_PATTERN = /(^|[\s="'])~\/\.ssh(\/[^\s"']*)?/g;
 const USE_KEYCHAIN_PATTERN = /^\s*UseKeychain\b/im;
 const HOST_SSH_DETECT_PATTERN = /(?:\/Users\/|\/home\/)[^/\s"']+\/\.ssh(?:\/|$|\s|["'])/;
 
@@ -571,6 +578,19 @@ export class SshRuntimeSandbox {
       }
     }
 
+    const defaultSandboxKeyPaths = DEFAULT_OPENSSH_KEY_NAMES.map((keyName) =>
+      path.join(this.sandboxDir, keyName),
+    ).filter((keyPath) => fs.existsSync(keyPath));
+    const fallbackIdentityBlock =
+      defaultSandboxKeyPaths.length > 0
+        ? [
+            '',
+            'Host *',
+            ...defaultSandboxKeyPaths.map((keyPath) => `  IdentityFile ${keyPath}`),
+            '',
+          ].join('\n')
+        : '';
+
     const configRel = path.relative(realSourceDir, safeRealpath(sourceConfigPath));
     const configInsideSource = !configRel.startsWith('..') && !path.isAbsolute(configRel);
     let effectiveConfigPath: string | undefined;
@@ -588,9 +608,21 @@ export class SshRuntimeSandbox {
           sourceDir: realSourceDir,
           homeDir: this.homeDir,
         });
-        fs.writeFileSync(effectiveConfigPath, sanitized, { encoding: 'utf8', mode: 0o600 });
+        fs.writeFileSync(effectiveConfigPath, `${sanitized}${fallbackIdentityBlock}`, {
+          encoding: 'utf8',
+          mode: 0o600,
+        });
+        fs.chmodSync(effectiveConfigPath, 0o600);
+      } else if (fallbackIdentityBlock.length > 0) {
+        fs.appendFileSync(effectiveConfigPath, fallbackIdentityBlock, 'utf8');
         fs.chmodSync(effectiveConfigPath, 0o600);
       }
+    } else if (defaultSandboxKeyPaths.length > 0) {
+      expectedRelPaths.add('config');
+      effectiveConfigPath = path.join(this.sandboxDir, 'config');
+      const minimalConfig = `${IGNORE_UNKNOWN_DIRECTIVE}\n${fallbackIdentityBlock}`;
+      fs.writeFileSync(effectiveConfigPath, minimalConfig, { encoding: 'utf8', mode: 0o600 });
+      fs.chmodSync(effectiveConfigPath, 0o600);
     }
 
     const mergedKnownHosts = mergeKnownHosts(sourceKnownHostsPath, previousSandboxKnownHosts);

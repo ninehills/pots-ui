@@ -145,10 +145,26 @@ function stripErrorCodePrefix(message: string): string {
   return message.replace(/^\[ERR_[A-Z_]+\]\s*/, '');
 }
 
+class PayloadTooLargeError extends PotsIpcError {
+  constructor(limitBytes: number) {
+    super('ERR_INVALID_INPUT', `请求体超过 ${limitBytes} 字节上限`);
+    this.name = 'PayloadTooLargeError';
+  }
+}
+
+interface SseClientEntry {
+  readonly res: ServerResponse;
+  readonly sessionId?: string;
+}
+
 function sendApiError(
   res: ServerResponse,
   error: unknown,
-  context: { readonly homeDir: string; readonly service: PotsBackendService },
+  context: {
+    readonly homeDir: string;
+    readonly service: PotsBackendService;
+    readonly req?: IncomingMessage;
+  },
 ): void {
   const code: PotsIpcErrorCode = extractIpcErrorCode(error) ?? 'ERR_IPC_UNAVAILABLE';
   const rawMessage =
@@ -165,13 +181,29 @@ function sendApiError(
       sandbox: context.service.getSshSandbox(),
     }) ?? '请求处理失败';
   const statusCode = mapErrorCodeToHttpStatus(code);
-  sendJson(res, statusCode, {
-    ok: false,
-    error: {
-      code,
-      message: formatIpcErrorMessage(code, sanitizedDetail),
+  const closeConnection = error instanceof PayloadTooLargeError;
+  if (closeConnection) {
+    res.shouldKeepAlive = false;
+    const destroyReq = (): void => {
+      if (context.req && !context.req.destroyed) {
+        context.req.destroy();
+      }
+    };
+    res.once('finish', destroyReq);
+    res.once('close', destroyReq);
+  }
+  sendJson(
+    res,
+    statusCode,
+    {
+      ok: false,
+      error: {
+        code,
+        message: formatIpcErrorMessage(code, sanitizedDetail),
+      },
     },
-  });
+    closeConnection ? { Connection: 'close' } : undefined,
+  );
 }
 
 function sleep(ms: number): Promise<void> {
@@ -211,7 +243,7 @@ async function readJsonBody(req: IncomingMessage, options?: { readonly optional?
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
       totalBytes += buf.length;
       if (totalBytes > MAX_JSON_BODY_BYTES) {
-        fail(createIpcError('ERR_INVALID_INPUT', `请求体超过 ${MAX_JSON_BODY_BYTES} 字节上限`));
+        fail(new PayloadTooLargeError(MAX_JSON_BODY_BYTES));
         return;
       }
       chunks.push(buf);
@@ -390,6 +422,11 @@ function serveStaticRequest(params: {
       res.destroy();
     }
   });
+  res.on('close', () => {
+    if (!stream.destroyed) {
+      stream.destroy();
+    }
+  });
   stream.pipe(res);
 }
 
@@ -403,15 +440,42 @@ export function createPotsHttpServer(options: CreatePotsHttpServerOptions): Pots
       : {}),
   });
 
-  const sseClients = new Set<ServerResponse>();
+  const sseClients = new Set<SseClientEntry>();
+  const closeSseClient = (entry: SseClientEntry): void => {
+    sseClients.delete(entry);
+    if (entry.res.destroyed) {
+      return;
+    }
+    try {
+      if (!entry.res.writableEnded) {
+        entry.res.end();
+      }
+    } catch {
+      entry.res.destroy();
+    }
+  };
+  const writeSseFrame = (entry: SseClientEntry, frame: string): void => {
+    if (entry.res.writableEnded || entry.res.destroyed) {
+      sseClients.delete(entry);
+      return;
+    }
+    if (entry.sessionId !== undefined && !auth.isSessionActive(entry.sessionId)) {
+      closeSseClient(entry);
+      return;
+    }
+    if (entry.res.writableNeedDrain) {
+      return;
+    }
+    try {
+      entry.res.write(frame);
+    } catch {
+      closeSseClient(entry);
+    }
+  };
   const broadcastClusterEvent = (event: ClusterUpdatedEvent): void => {
     const frame = `event: cluster-updated\ndata: ${JSON.stringify(event)}\n\n`;
-    for (const client of sseClients) {
-      if (client.writableEnded || client.destroyed) {
-        sseClients.delete(client);
-        continue;
-      }
-      client.write(frame);
+    for (const entry of [...sseClients]) {
+      writeSseFrame(entry, frame);
     }
   };
 
@@ -432,12 +496,8 @@ export function createPotsHttpServer(options: CreatePotsHttpServerOptions): Pots
 
   const heartbeatIntervalMs = options.sseHeartbeatIntervalMs ?? SSE_HEARTBEAT_INTERVAL_MS;
   const heartbeatTimer = setInterval(() => {
-    for (const client of sseClients) {
-      if (client.writableEnded || client.destroyed) {
-        sseClients.delete(client);
-        continue;
-      }
-      client.write(': keepalive\n\n');
+    for (const entry of [...sseClients]) {
+      writeSseFrame(entry, ': keepalive\n\n');
     }
   }, heartbeatIntervalMs);
   heartbeatTimer.unref();
@@ -504,6 +564,13 @@ export function createPotsHttpServer(options: CreatePotsHttpServerOptions): Pots
     if (method === 'POST' && pathname === '/api/auth/logout') {
       const sessionId = auth.extractSessionId(req);
       auth.revokeSession(sessionId);
+      if (sessionId) {
+        for (const entry of [...sseClients]) {
+          if (entry.sessionId === sessionId) {
+            closeSseClient(entry);
+          }
+        }
+      }
       sendApiSuccess(
         res,
         {
@@ -540,13 +607,27 @@ export function createPotsHttpServer(options: CreatePotsHttpServerOptions): Pots
         Connection: 'keep-alive',
         'X-Accel-Buffering': 'no',
       });
-      res.write(': connected\n\n');
-      sseClients.add(res);
+      const entry: SseClientEntry = {
+        res,
+        ...(authResult.channel === 'cookie' && authResult.sessionId
+          ? { sessionId: authResult.sessionId }
+          : {}),
+      };
       const cleanup = (): void => {
-        sseClients.delete(res);
+        sseClients.delete(entry);
+      };
+      const onStreamError = (): void => {
+        sseClients.delete(entry);
+        if (!res.destroyed) {
+          res.destroy();
+        }
       };
       req.on('close', cleanup);
       res.on('close', cleanup);
+      req.on('error', onStreamError);
+      res.on('error', onStreamError);
+      sseClients.add(entry);
+      writeSseFrame(entry, ': connected\n\n');
       return;
     }
 
@@ -712,7 +793,7 @@ export function createPotsHttpServer(options: CreatePotsHttpServerOptions): Pots
     if (parsedUrl.pathname === '/api' || parsedUrl.pathname.startsWith('/api/')) {
       void handleApiRequest(req, res, parsedUrl).catch((error: unknown) => {
         if (!res.headersSent) {
-          sendApiError(res, error, { homeDir: options.homeDir, service });
+          sendApiError(res, error, { homeDir: options.homeDir, service, req });
         } else if (!res.writableEnded) {
           res.end();
         }
@@ -761,10 +842,8 @@ export function createPotsHttpServer(options: CreatePotsHttpServerOptions): Pots
 
   const close = async (): Promise<void> => {
     clearInterval(heartbeatTimer);
-    for (const client of sseClients) {
-      if (!client.writableEnded) {
-        client.end();
-      }
+    for (const entry of [...sseClients]) {
+      closeSseClient(entry);
     }
     sseClients.clear();
     await new Promise<void>((resolve) => {
@@ -775,6 +854,7 @@ export function createPotsHttpServer(options: CreatePotsHttpServerOptions): Pots
       server.close(() => {
         resolve();
       });
+      server.closeIdleConnections();
     });
     if (ownsService) {
       service.dispose();

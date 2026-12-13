@@ -122,6 +122,18 @@ export class ServerAuthManager {
     }
   }
 
+  isSessionActive(sessionId: string, now = Date.now()): boolean {
+    const expiresAt = this.sessions.get(sessionId);
+    if (expiresAt === undefined) {
+      return false;
+    }
+    if (expiresAt <= now) {
+      this.sessions.delete(sessionId);
+      return false;
+    }
+    return true;
+  }
+
   extractSessionId(req: IncomingMessage): string | undefined {
     const cookies = parseCookieHeader(req.headers.cookie);
     return cookies.get(SESSION_COOKIE_NAME);
