@@ -2,6 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isReadOnlyMode } from '../main/backendService.js';
+import { formatRedactedErrorDetail } from '../main/collectors/sshCollector.js';
 import {
   createPotsHttpServer,
   DEFAULT_SERVER_HOST,
@@ -76,7 +77,9 @@ async function main(): Promise<void> {
 }
 
 void main().catch((error: unknown) => {
-  const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`[pots-ui-server] startup failed: ${message}\n`);
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  const safeMessage =
+    formatRedactedErrorDetail(rawMessage, { homeDir: os.homedir() }) ?? 'startup error';
+  process.stderr.write(`[pots-ui-server] startup failed: ${safeMessage}\n`);
   process.exit(1);
 });
