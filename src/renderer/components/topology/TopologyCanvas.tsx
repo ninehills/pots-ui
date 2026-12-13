@@ -22,6 +22,7 @@ import type {
   ThemeMode,
   TopologyEdge,
   TopologyFilters,
+  WindowActivityState,
 } from '../../types/pots';
 import { computeEdgeBadgePlacements } from '../../utils/edgeBadgeLayout';
 import {
@@ -64,6 +65,7 @@ interface TopologyCanvasProps {
   readonly channels: readonly Channel[];
   readonly edges: readonly TopologyEdge[];
   readonly theme: ThemeMode;
+  readonly windowActivity: WindowActivityState;
   readonly hasRightPanel: boolean;
   readonly selectedBotId: string | null;
   readonly selectedChannelId: string | null;
@@ -296,6 +298,7 @@ function TopologyCanvasInner({
   channels,
   edges,
   theme,
+  windowActivity,
   hasRightPanel,
   selectedBotId,
   selectedChannelId,
@@ -324,13 +327,21 @@ function TopologyCanvasInner({
   } | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const prevShowMiniMapRef = useRef(showMiniMap);
+  const prevWindowActivityRef = useRef<WindowActivityState>(windowActivity);
 
   useEffect(() => {
+    const prev = prevWindowActivityRef.current;
+    prevWindowActivityRef.current = windowActivity;
+    if (windowActivity === 'active' && prev !== 'active') {
+      setNowMs(Date.now());
+    }
+    if (windowActivity === 'hidden') return;
+    const intervalMs = windowActivity === 'active' ? 30_000 : 60_000;
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
-    }, 30_000);
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [windowActivity]);
 
   const layout = useMemo(
     () => computeTopologyLayout(hosts, bots, channels, edges),
@@ -1391,7 +1402,7 @@ function TopologyCanvasInner({
           )}
 
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <span className="inline-flex items-center gap-1 whitespace-nowrap" title="近 1 小时内有消息，连续实线叠加流光脉冲">
+            <span className="inline-flex items-center gap-1 whitespace-nowrap" title="近 1 小时内有消息，高亮加粗实线（悬停显示流向脉冲）">
               <svg width="18" height="10" viewBox="0 0 18 10" aria-hidden="true">
                 <line x1="1" y1="5" x2="17" y2="5" stroke="var(--edge-channel-active)" strokeWidth="2.2" />
                 <circle cx="10" cy="5" r="2.2" fill="var(--edge-channel-active)" />

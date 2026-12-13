@@ -9,6 +9,7 @@ import { ConfirmModal } from './components/modals/ConfirmModal';
 import { HostManagerModal } from './components/modals/HostManagerModal';
 import { EmptyClusterGuide } from './components/topology/EmptyClusterGuide';
 import { TopologyCanvas } from './components/topology/TopologyCanvas';
+import { useWindowActivity } from './hooks/useWindowActivity';
 import { potsAdapter } from './services/potsAdapter';
 import type {
   AppRuntimeConfig,
@@ -32,8 +33,17 @@ import type {
   TopologyFilters,
   TraceFocusIntent,
   TraceReturnContext,
+  WindowActivityState,
 } from './types/pots';
 import { formatErrorMessage, getBotStatusMeta } from './utils/format';
+
+interface RefreshClusterOptions {
+  readonly includeGlobalTokens?: boolean;
+  readonly includeRuntimeConfig?: boolean;
+  readonly includeSshCandidates?: boolean;
+}
+
+const FOREGROUND_RESUME_MIN_GAP_MS = 1_500;
 
 type PendingConfirmAction =
   | { readonly kind: 'restart-bot'; readonly botId: string }
@@ -110,6 +120,18 @@ export function App() {
   const [toasts, setToasts] = useState<readonly ToastMessage[]>([]);
 
   const refreshInFlightRef = useRef(false);
+  const initialLoadedRef = useRef(false);
+  const lastRefreshAtRef = useRef(0);
+  const windowActivity = useWindowActivity();
+  const windowActivityRef = useRef<WindowActivityState>(windowActivity);
+  windowActivityRef.current = windowActivity;
+  const prevWindowActivityRef = useRef<WindowActivityState>(windowActivity);
+  const viewModeRef = useRef<PrimaryViewMode>(viewMode);
+  viewModeRef.current = viewMode;
+  const activeDetailTabRef = useRef<DetailTabKey>(activeDetailTab);
+  activeDetailTabRef.current = activeDetailTab;
+  const hostManagerOpenRef = useRef<boolean>(hostManagerOpen);
+  hostManagerOpenRef.current = hostManagerOpen;
   const selectedBotIdRef = useRef<string | null>(null);
   selectedBotIdRef.current = selectedBotId;
   const selectedChannelIdRef = useRef<string | null>(null);
@@ -130,66 +152,91 @@ export function App() {
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
-  const refreshCluster = useCallback(async (silent = false) => {
-    if (refreshInFlightRef.current) return;
-    refreshInFlightRef.current = true;
-    try {
-      const [cfg, snapshot, globalTokens, interBot, candidates] = await Promise.all([
-        potsAdapter.getRuntimeConfig(),
-        potsAdapter.getClusterSnapshot(),
-        potsAdapter.getGlobalTokensMetric(),
-        potsAdapter.getAllInterBotMessages(),
-        potsAdapter.getSshCandidates(),
-      ]);
-      setRuntimeConfig(cfg);
-      setHosts(snapshot.hosts);
-      setBots(snapshot.bots);
-      setChannels(snapshot.channels);
-      setEdges(snapshot.edges);
-      setGlobalTokenUsage(globalTokens);
-      setAllInterBotMessages(interBot);
-      setSshCandidates(candidates);
-      setInitialLoaded(true);
+  const refreshCluster = useCallback(
+    async (silent = false, options?: RefreshClusterOptions) => {
+      if (refreshInFlightRef.current) return;
+      refreshInFlightRef.current = true;
+      const isFullRefresh = !silent || !initialLoadedRef.current;
+      const includeRuntimeConfig = options?.includeRuntimeConfig ?? isFullRefresh;
+      const needsTokensForActiveView =
+        viewModeRef.current === 'global-tokens' ||
+        (selectedBotIdRef.current !== null && activeDetailTabRef.current === 'tokens');
+      const includeGlobalTokens =
+        options?.includeGlobalTokens ?? (isFullRefresh || needsTokensForActiveView);
+      const includeSshCandidates =
+        options?.includeSshCandidates ?? (isFullRefresh || hostManagerOpenRef.current);
 
-      const currentBotId = selectedBotIdRef.current;
-      if (currentBotId && snapshot.bots.some((b) => b.id === currentBotId)) {
-        try {
-          const updatedDetail = await potsAdapter.getBotDetail(currentBotId);
-          if (selectedBotIdRef.current === currentBotId) {
-            setBotDetail(updatedDetail);
-          }
-        } catch {
-          // Keep last valid detail on transient refresh error
+      try {
+        const [cfg, snapshot, globalTokens, interBot, candidates] = await Promise.all([
+          includeRuntimeConfig ? potsAdapter.getRuntimeConfig() : Promise.resolve(null),
+          potsAdapter.getClusterSnapshot(),
+          includeGlobalTokens ? potsAdapter.getGlobalTokensMetric() : Promise.resolve(null),
+          potsAdapter.getAllInterBotMessages(),
+          includeSshCandidates ? potsAdapter.getSshCandidates() : Promise.resolve(null),
+        ]);
+        if (cfg !== null) {
+          setRuntimeConfig(cfg);
         }
-      }
+        setHosts(snapshot.hosts);
+        setBots(snapshot.bots);
+        setChannels(snapshot.channels);
+        setEdges(snapshot.edges);
+        if (globalTokens !== null) {
+          setGlobalTokenUsage(globalTokens);
+        }
+        setAllInterBotMessages(interBot);
+        if (candidates !== null) {
+          setSshCandidates(candidates);
+        }
+        initialLoadedRef.current = true;
+        setInitialLoaded(true);
+        lastRefreshAtRef.current = Date.now();
 
-      const currentChannelId = selectedChannelIdRef.current;
-      if (currentChannelId && snapshot.channels.some((c) => c.id === currentChannelId)) {
-        try {
-          const updatedOverview = await potsAdapter.getChannelOverview(currentChannelId);
-          if (selectedChannelIdRef.current === currentChannelId) {
-            setChannelOverview(updatedOverview);
+        const currentBotId = selectedBotIdRef.current;
+        if (currentBotId && snapshot.bots.some((b) => b.id === currentBotId)) {
+          try {
+            const updatedDetail = await potsAdapter.getBotDetail(currentBotId);
+            if (selectedBotIdRef.current === currentBotId) {
+              setBotDetail(updatedDetail);
+            }
+          } catch {
+            // Keep last valid detail on transient refresh error
           }
-        } catch {
-          // Keep last valid overview on transient refresh error
         }
+
+        const currentChannelId = selectedChannelIdRef.current;
+        if (currentChannelId && snapshot.channels.some((c) => c.id === currentChannelId)) {
+          try {
+            const updatedOverview = await potsAdapter.getChannelOverview(currentChannelId);
+            if (selectedChannelIdRef.current === currentChannelId) {
+              setChannelOverview(updatedOverview);
+            }
+          } catch {
+            // Keep last valid overview on transient refresh error
+          }
+        }
+      } catch (err: unknown) {
+        if (!silent) {
+          pushToast('error', '集群数据刷新失败', formatErrorMessage(err));
+        }
+      } finally {
+        refreshInFlightRef.current = false;
       }
-    } catch (err: unknown) {
-      if (!silent) {
-        pushToast('error', '集群数据刷新失败', formatErrorMessage(err));
-      }
-    } finally {
-      refreshInFlightRef.current = false;
-    }
-  }, [pushToast]);
+    },
+    [pushToast],
+  );
 
   useEffect(() => {
-    void refreshCluster(false);
+    void refreshCluster(false, {
+      includeRuntimeConfig: true,
+      includeGlobalTokens: true,
+      includeSshCandidates: true,
+    });
   }, [refreshCluster]);
 
   useEffect(() => {
     const unsubscribe = potsAdapter.onClusterUpdated?.(() => {
-      if (document.visibilityState === 'visible') {
+      if (windowActivityRef.current !== 'hidden') {
         void refreshCluster(true);
       }
     });
@@ -199,26 +246,72 @@ export function App() {
   }, [refreshCluster]);
 
   useEffect(() => {
-    const intervalMs = Math.max(2_000, runtimeConfig?.pollIntervalMs ?? 5_000);
+    const prev = prevWindowActivityRef.current;
+    prevWindowActivityRef.current = windowActivity;
 
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        void refreshCluster(true);
-      }
-    };
+    if (
+      windowActivity === 'active' &&
+      (prev === 'hidden' || prev === 'unfocused') &&
+      Date.now() - lastRefreshAtRef.current >= FOREGROUND_RESUME_MIN_GAP_MS
+    ) {
+      void refreshCluster(true);
+    }
 
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    if (windowActivity === 'hidden') {
+      return;
+    }
+
+    const baseIntervalMs = Math.max(2_000, runtimeConfig?.pollIntervalMs ?? 5_000);
+    const intervalMs =
+      windowActivity === 'active' ? baseIntervalMs : Math.max(30_000, baseIntervalMs * 6);
+
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void refreshCluster(true);
-      }
+      void refreshCluster(true);
     }, intervalMs);
 
     return () => {
-      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.clearInterval(timer);
     };
-  }, [refreshCluster, runtimeConfig?.pollIntervalMs]);
+  }, [refreshCluster, runtimeConfig?.pollIntervalMs, windowActivity]);
+
+  const needsGlobalTokensView =
+    viewMode === 'global-tokens' || (selectedBotId !== null && activeDetailTab === 'tokens');
+
+  useEffect(() => {
+    if (!initialLoaded || !needsGlobalTokensView) return;
+    let cancelled = false;
+    void potsAdapter
+      .getGlobalTokensMetric()
+      .then((metric) => {
+        if (!cancelled) {
+          setGlobalTokenUsage(metric);
+        }
+      })
+      .catch(() => {
+        // Keep previous metric on transient view-switch fetch failure
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialLoaded, needsGlobalTokensView]);
+
+  useEffect(() => {
+    if (!initialLoaded || !hostManagerOpen) return;
+    let cancelled = false;
+    void potsAdapter
+      .getSshCandidates()
+      .then((candidates) => {
+        if (!cancelled) {
+          setSshCandidates(candidates);
+        }
+      })
+      .catch(() => {
+        // Keep previous candidates on transient modal-open fetch failure
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialLoaded, hostManagerOpen]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -805,6 +898,7 @@ export function App() {
                 channels={channels}
                 edges={edges}
                 theme={theme}
+                windowActivity={windowActivity}
                 hasRightPanel={hasRightPanel}
                 selectedBotId={selectedBotId}
                 selectedChannelId={selectedChannelId}
@@ -834,6 +928,7 @@ export function App() {
                 allBots={bots}
                 allInterBotMessages={allInterBotMessages}
                 globalTokenUsage={globalTokenUsage}
+                windowActivity={windowActivity}
                 activeTab={activeDetailTab}
                 fullWidth={detailFullWidth}
                 widthPx={detailWidthPx}

@@ -178,17 +178,38 @@ body,
 
 .animate-pulse-dot {
   @media (prefers-reduced-motion: no-preference) {
+    animation: pulse-dot 1.8s ease-in-out 3;
+  }
+}
+
+.animate-pulse-dot.rounded-full {
+  box-shadow: 0 0 0 2px var(--status-working-bg);
+}
+
+.group:hover .animate-pulse-dot {
+  @media (prefers-reduced-motion: no-preference) {
     animation: pulse-dot 1.8s ease-in-out infinite;
   }
 }
 
 .pots-edge-pulse {
   @media (prefers-reduced-motion: no-preference) {
-    animation: potsEdgePulse 2.6s linear infinite;
+    animation: potsEdgePulse 2.4s linear 2;
   }
   @media (prefers-reduced-motion: reduce) {
     display: none;
   }
+}
+
+.pots-edge-pulse.pots-edge-pulse--interactive {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: potsEdgePulse 2.2s linear infinite;
+  }
+}
+
+:root[data-window-activity="hidden"] *,
+:root[data-window-activity="unfocused"] * {
+  animation-play-state: paused !important;
 }
 
 /* Native <dialog> modal scroll containment prevents wheel chaining to background canvas */

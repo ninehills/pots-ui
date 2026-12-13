@@ -21,9 +21,24 @@ import type {
   TopologyEdge,
   TracePageQuery,
   TracePageResult,
+  WindowActivitySnapshot,
+  WindowActivityState,
 } from '../types/pots';
 
 export type { PotsHostAdapter } from '../types/pots';
+
+function deriveBrowserWindowActivity(): WindowActivitySnapshot {
+  const isVisible = typeof document === 'undefined' ? true : document.visibilityState !== 'hidden';
+  const isFocused = typeof document === 'undefined' ? true : document.hasFocus();
+  const state: WindowActivityState = !isVisible ? 'hidden' : isFocused ? 'active' : 'unfocused';
+  return {
+    state,
+    isVisible,
+    isMinimized: false,
+    isFocused,
+    updatedAt: Date.now(),
+  };
+}
 
 function requireNativeApi(): PotsHostAdapter {
   const api = typeof window !== 'undefined' ? window.potsApi : undefined;
@@ -122,6 +137,42 @@ export class IpcPotsHostAdapter implements PotsHostAdapter {
   onClusterUpdated(listener: (event: ClusterUpdatedEvent) => void): () => void {
     const api = typeof window !== 'undefined' ? window.potsApi : undefined;
     return api?.onClusterUpdated ? api.onClusterUpdated(listener) : () => undefined;
+  }
+
+  getWindowActivity(): Promise<WindowActivitySnapshot> {
+    const api = typeof window !== 'undefined' ? window.potsApi : undefined;
+    if (api?.getWindowActivity) {
+      return api.getWindowActivity();
+    }
+    return Promise.resolve(deriveBrowserWindowActivity());
+  }
+
+  onWindowActivityChanged(listener: (snapshot: WindowActivitySnapshot) => void): () => void {
+    const api = typeof window !== 'undefined' ? window.potsApi : undefined;
+    if (api?.onWindowActivityChanged) {
+      return api.onWindowActivityChanged(listener);
+    }
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
+      return () => undefined;
+    }
+
+    let lastState: WindowActivityState | null = null;
+    const emitIfChanged = () => {
+      const snapshot = deriveBrowserWindowActivity();
+      if (snapshot.state === lastState) return;
+      lastState = snapshot.state;
+      listener(snapshot);
+    };
+
+    document.addEventListener('visibilitychange', emitIfChanged);
+    window.addEventListener('focus', emitIfChanged);
+    window.addEventListener('blur', emitIfChanged);
+
+    return () => {
+      document.removeEventListener('visibilitychange', emitIfChanged);
+      window.removeEventListener('focus', emitIfChanged);
+      window.removeEventListener('blur', emitIfChanged);
+    };
   }
 }
 

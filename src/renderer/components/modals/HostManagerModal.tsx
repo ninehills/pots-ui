@@ -23,6 +23,7 @@ import type {
   SshTestResult,
 } from '../../types/pots';
 import { formatErrorMessage, formatTimeHms } from '../../utils/format';
+import { resolveHostCollectionPresentation } from '../../utils/hostCollection';
 
 interface HostManagerModalProps {
   readonly open: boolean;
@@ -390,14 +391,21 @@ export function HostManagerModal({
                   const restarting = restartingGatewayHostIds.has(host.id);
                   const testingThis = testingExistingHostId === host.id;
                   const testNote = existingHostLatencyNote[host.id];
+                  const collection = resolveHostCollectionPresentation(host);
+                  const isConnectedStopped = !collection.isError && !collection.isDegraded && !host.gateway.running;
 
                   return (
                     <div
                       key={host.id}
+                      data-host-collection-status={collection.status}
                       className="rounded-lg p-3.5 space-y-2 text-xs"
                       style={{
                         backgroundColor: 'var(--bg-surface)',
-                        border: '1px solid var(--border-subtle)',
+                        border: collection.isError
+                          ? '1px solid var(--status-error)'
+                          : collection.isDegraded
+                            ? '1px solid var(--status-waiting)'
+                            : '1px solid var(--border-subtle)',
                       }}
                     >
                       <div className="flex items-center justify-between gap-3 min-w-0">
@@ -418,6 +426,44 @@ export function HostManagerModal({
                           >
                             {host.connectionMode === 'local' ? '本机 local' : 'SSH 远端'}
                           </span>
+                          {collection.isError && (
+                            <span
+                              className="rounded px-1.5 py-0.5 text-[10px] font-medium shrink-0"
+                              style={{
+                                backgroundColor: 'var(--status-error-bg)',
+                                border: '1px solid var(--status-error)',
+                                color: 'var(--status-error)',
+                              }}
+                              title={collection.tooltip}
+                            >
+                              采集失败
+                            </span>
+                          )}
+                          {collection.isDegraded && (
+                            <span
+                              className="rounded px-1.5 py-0.5 text-[10px] font-medium shrink-0"
+                              style={{
+                                backgroundColor: 'var(--status-waiting-bg)',
+                                border: '1px solid var(--status-waiting)',
+                                color: 'var(--status-waiting)',
+                              }}
+                              title={collection.tooltip}
+                            >
+                              同步异常（缓存）
+                            </span>
+                          )}
+                          {isConnectedStopped && (
+                            <span
+                              className="rounded px-1.5 py-0.5 text-[10px] font-medium shrink-0"
+                              style={{
+                                backgroundColor: 'var(--status-offline-bg)',
+                                border: '1px solid var(--border-default)',
+                                color: 'var(--text-secondary)',
+                              }}
+                            >
+                              已连通 · Gateway 未运行
+                            </span>
+                          )}
                           <span
                             className="font-mono-tech text-[11px] ellipsis-line min-w-0"
                             style={{ color: 'var(--text-secondary)' }}
@@ -466,14 +512,19 @@ export function HostManagerModal({
                           </button>
                           <button
                             type="button"
-                            disabled={restarting}
+                            disabled={restarting || collection.isError}
                             onClick={() => onRequestRestartGateway(host.id)}
-                            className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                            className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                             style={{
                               backgroundColor: 'var(--bg-surface-subtle)',
                               border: '1px solid var(--border-default)',
                               color: 'var(--text-primary)',
                             }}
+                            title={
+                              collection.isError
+                                ? `主机采集失败（${collection.summary}），请先重新扫描或测试连接`
+                                : `重启 ${host.alias} 主机 Gateway`
+                            }
                           >
                             {restarting ? <Loader2 size={11} className="animate-spin" /> : <RotateCcw size={11} />}
                             重启 Gateway
@@ -500,12 +551,92 @@ export function HostManagerModal({
                         className="flex flex-wrap items-center gap-3 font-mono-tech text-[11px]"
                         style={{ color: 'var(--text-muted)' }}
                       >
-                        <span>OS: {host.osDescription}</span>
-                        <span>Gateway PID: {host.gateway.pid ?? '-'}</span>
-                        <span>Pots v{host.gateway.version}</span>
-                        <span>发现 {count} 个 Bot</span>
-                        <span>上次扫描: {formatTimeHms(host.gateway.lastScanAt)}</span>
+                        {collection.isError ? (
+                          <>
+                            <span style={{ color: 'var(--status-error)' }}>
+                              采集失败（Gateway 状态未知）
+                            </span>
+                            <span>上次尝试: {formatTimeHms(host.gateway.lastScanAt)}</span>
+                          </>
+                        ) : collection.isDegraded ? (
+                          <>
+                            <span style={{ color: 'var(--status-waiting)' }}>
+                              同步异常（展示上次成功缓存）
+                            </span>
+                            <span>
+                              Gateway:{' '}
+                              {host.gateway.running
+                                ? `运行中 (PID ${host.gateway.pid ?? '-'})`
+                                : '未运行'}
+                            </span>
+                            <span>Pots v{host.gateway.version}</span>
+                            <span>缓存 {count} 个 Bot</span>
+                            <span>上次尝试: {formatTimeHms(host.gateway.lastScanAt)}</span>
+                          </>
+                        ) : isConnectedStopped ? (
+                          <>
+                            <span style={{ color: 'var(--text-secondary)' }}>
+                              已连通 · Gateway 未运行
+                            </span>
+                            <span>OS: {host.osDescription}</span>
+                            <span>发现 {count} 个 Bot</span>
+                            <span>上次扫描: {formatTimeHms(host.gateway.lastScanAt)}</span>
+                          </>
+                        ) : (
+                          <>
+                            <span>OS: {host.osDescription}</span>
+                            <span>Gateway PID: {host.gateway.pid ?? '-'}</span>
+                            <span>Pots v{host.gateway.version}</span>
+                            <span>发现 {count} 个 Bot</span>
+                            <span>上次扫描: {formatTimeHms(host.gateway.lastScanAt)}</span>
+                          </>
+                        )}
                       </div>
+
+                      {collection.error && (
+                        <div
+                          className="rounded-md px-2.5 py-2 space-y-1 text-[11px]"
+                          style={{
+                            backgroundColor: collection.isError
+                              ? 'var(--status-error-bg)'
+                              : 'var(--status-waiting-bg)',
+                            border: `1px solid ${collection.isError ? 'var(--status-error)' : 'var(--status-waiting)'}`,
+                            color: collection.isError
+                              ? 'var(--status-error)'
+                              : 'var(--status-waiting)',
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <AlertCircle size={13} className="shrink-0" />
+                              <span
+                                className="font-mono-tech text-[10px] font-semibold px-1.5 py-0.5 rounded shrink-0"
+                                style={{
+                                  backgroundColor: 'var(--bg-surface)',
+                                  border: `1px solid ${collection.isError ? 'var(--status-error)' : 'var(--status-waiting)'}`,
+                                }}
+                              >
+                                {collection.error.code}
+                              </span>
+                              <span className="font-medium">{collection.error.summary}</span>
+                            </div>
+                            <span className="font-mono-tech text-[10px] shrink-0 opacity-85">
+                              {formatTimeHms(collection.error.at)}
+                            </span>
+                          </div>
+                          {collection.error.detail && (
+                            <div
+                              className="font-mono-tech text-[10px] break-all rounded px-2 py-1"
+                              style={{
+                                backgroundColor: 'var(--bg-surface)',
+                                color: 'var(--text-primary)',
+                              }}
+                            >
+                              {collection.error.detail}
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {testNote && (
                         <div

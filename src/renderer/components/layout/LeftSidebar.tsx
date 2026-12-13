@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, PanelLeftClose, PanelLeftOpen, Search, Server } from 'lucide-react';
 import type { Bot, BotRuntimeStatus, Host, PrimaryViewMode } from '../../types/pots';
 import { getContextUsageMetrics } from '../../utils/format';
+import { resolveHostCollectionPresentation } from '../../utils/hostCollection';
 import { StatusDot } from '../common/StatusBadge';
 
 interface LeftSidebarProps {
@@ -121,16 +122,31 @@ export function LeftSidebar({
         <div className="flex flex-col items-center gap-2 w-full px-1">
           {hosts.map((host) => {
             const hostBots = botsByHost.get(host.id) ?? [];
-            if (hostBots.length === 0) return null;
+            const collection = resolveHostCollectionPresentation(host);
+            if (hostBots.length === 0 && !collection.isError) return null;
             return (
               <div key={host.id} className="w-full flex flex-col items-center gap-1">
                 <div
                   className="w-full text-center font-mono-tech text-[9px] font-semibold leading-none py-0.5 rounded"
                   style={{
-                    backgroundColor: 'var(--bg-surface-subtle)',
-                    color: 'var(--text-muted)',
+                    backgroundColor: collection.isError
+                      ? 'var(--status-error-bg)'
+                      : collection.isDegraded
+                        ? 'var(--status-waiting-bg)'
+                        : 'var(--bg-surface-subtle)',
+                    color: collection.isError
+                      ? 'var(--status-error)'
+                      : collection.isDegraded
+                        ? 'var(--status-waiting)'
+                        : 'var(--text-muted)',
                   }}
-                  title={`主机 ${host.alias} (${hostBots.length} Bots)`}
+                  title={
+                    collection.isError
+                      ? `主机 ${host.alias} 采集失败：${collection.tooltip}`
+                      : collection.isDegraded
+                        ? `主机 ${host.alias} 同步异常（缓存 ${hostBots.length} Bots）：${collection.tooltip}`
+                        : `主机 ${host.alias} (${hostBots.length} Bots)`
+                  }
                 >
                   {getHostRailLabel(host.alias)}
                 </div>
@@ -142,7 +158,7 @@ export function LeftSidebar({
                       key={bot.id}
                       type="button"
                       onClick={() => onSelectBot(bot.id)}
-                      className="w-8 h-8 rounded-md flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-all"
+                      className="group w-8 h-8 rounded-md flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-all"
                       style={{
                         backgroundColor: isSelected ? 'var(--accent-subtle)' : 'transparent',
                         border: isSelected ? '1px solid var(--accent-primary)' : '1px solid transparent',
@@ -243,17 +259,27 @@ export function LeftSidebar({
         {hosts.map((host) => {
           const hostBots = filteredBotsByHost.get(host.id) ?? [];
           const isCollapsed = collapsedHostIds.has(host.id);
+          const collection = resolveHostCollectionPresentation(host);
           return (
-            <div key={host.id}>
+            <div key={host.id} data-host-collection-status={collection.status}>
               <button
                 type="button"
                 onClick={() => toggleHost(host.id)}
                 className="w-full flex items-center justify-between gap-1.5 rounded-md px-1.5 py-1 text-left cursor-pointer hover:opacity-90"
                 style={{ color: 'var(--text-secondary)' }}
+                title={collection.isError || collection.isDegraded ? collection.tooltip : undefined}
               >
                 <span className="flex items-center gap-1 min-w-0">
-                  {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                  <Server size={12} className="shrink-0" />
+                  {isCollapsed ? <ChevronRight size={13} className="shrink-0" /> : <ChevronDown size={13} className="shrink-0" />}
+                  {collection.isError ? (
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: 'var(--status-error)' }}
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Server size={12} className="shrink-0" />
+                  )}
                   <span className="font-mono-tech text-xs font-semibold ellipsis-line" style={{ color: 'var(--text-primary)' }}>
                     {host.alias}
                   </span>
@@ -261,23 +287,64 @@ export function LeftSidebar({
                     {host.connectionMode === 'local' ? '本机' : 'SSH'}
                   </span>
                 </span>
-                <span
-                  className="font-mono-tech text-[10px] px-1.5 py-0.5 rounded shrink-0"
-                  style={{
-                    backgroundColor: 'var(--bg-surface-subtle)',
-                    color: 'var(--text-secondary)',
-                  }}
-                >
-                  {hostBots.length}
-                </span>
+                {collection.isError ? (
+                  <span
+                    className="text-[10px] font-medium px-1.5 py-0.5 rounded shrink-0"
+                    style={{
+                      backgroundColor: 'var(--status-error-bg)',
+                      color: 'var(--status-error)',
+                    }}
+                    title={collection.tooltip}
+                  >
+                    采集失败
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 shrink-0">
+                    {collection.isDegraded && (
+                      <span
+                        className="text-[10px] font-medium px-1 py-0.5 rounded leading-none shrink-0"
+                        style={{
+                          backgroundColor: 'var(--status-waiting-bg)',
+                          color: 'var(--status-waiting)',
+                        }}
+                        title={collection.tooltip}
+                      >
+                        同步异常
+                      </span>
+                    )}
+                    <span
+                      className="font-mono-tech text-[10px] px-1.5 py-0.5 rounded shrink-0"
+                      style={{
+                        backgroundColor: 'var(--bg-surface-subtle)',
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      {hostBots.length}
+                    </span>
+                  </span>
+                )}
               </button>
 
               {!isCollapsed && (
                 <div className="mt-1 space-y-0.5 pl-2">
                   {hostBots.length === 0 ? (
-                    <div className="px-2 py-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                      无匹配 Bot
-                    </div>
+                    collection.isError ? (
+                      <div
+                        className="rounded-md px-2 py-1.5 text-[11px] leading-snug"
+                        style={{
+                          backgroundColor: 'var(--status-error-bg)',
+                          border: '1px solid var(--status-error)',
+                          color: 'var(--status-error)',
+                        }}
+                        title={collection.tooltip}
+                      >
+                        采集失败：{collection.summary}
+                      </div>
+                    ) : (
+                      <div className="px-2 py-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        无匹配 Bot
+                      </div>
+                    )
                   ) : (
                     hostBots.map((bot) => {
                       const isSelected = viewMode === 'topology' && bot.id === selectedBotId;
@@ -291,7 +358,7 @@ export function LeftSidebar({
                           key={bot.id}
                           type="button"
                           onClick={() => onSelectBot(bot.id)}
-                          className="w-full flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left cursor-pointer transition-colors"
+                          className="group w-full flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left cursor-pointer transition-colors"
                           style={{
                             backgroundColor: isSelected ? 'var(--accent-subtle)' : 'transparent',
                             border: isSelected ? '1px solid var(--accent-primary)' : '1px solid transparent',

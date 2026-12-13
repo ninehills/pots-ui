@@ -61,8 +61,8 @@ export function StatusPill({ status, compact = false }: StatusPillProps) {
     <span
       className={
         compact
-          ? 'inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[11px] font-medium leading-none shrink-0'
-          : 'inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium leading-4 shrink-0'
+          ? 'group inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[11px] font-medium leading-none shrink-0'
+          : 'group inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium leading-4 shrink-0'
       }
       style={{
         color: meta.colorVar,
@@ -127,8 +127,8 @@ export function SubagentStatusBadge({ status, compact = false }: SubagentStatusB
     <span
       className={
         compact
-          ? 'inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none shrink-0'
-          : 'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold leading-none shrink-0'
+          ? 'group inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none shrink-0'
+          : 'group inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold leading-none shrink-0'
       }
       style={{
         color: meta.colorVar,

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -12,7 +12,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { countSubagentNodes, filterSubagentTree, flattenSubagentNodes } from '../../utils/subagentTree';
-import type { Bot, LiveSession, SubagentTaskNode } from '../../types/pots';
+import type { Bot, LiveSession, SubagentTaskNode, WindowActivityState } from '../../types/pots';
 import {
   formatCountdown,
   formatDateTimeFull,
@@ -33,6 +33,7 @@ interface LiveSessionTabProps {
   readonly bot: Bot;
   readonly liveSession: LiveSession;
   readonly subagentTree: readonly SubagentTaskNode[];
+  readonly windowActivity: WindowActivityState;
   readonly definitionError?: string;
   readonly onJumpToTrace: (traceId: string) => void;
   readonly onInspectSubagent: (childId: string) => void;
@@ -63,6 +64,7 @@ export function LiveSessionTab({
   bot,
   liveSession,
   subagentTree,
+  windowActivity,
   definitionError,
   onJumpToTrace,
   onInspectSubagent,
@@ -75,16 +77,42 @@ export function LiveSessionTab({
     return new Set(failing);
   });
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
+  const prevWindowActivityRef = useRef<WindowActivityState>(windowActivity);
+
+  const { totalCount, activeCount, historyCount, visibleFlatNodes } = useMemo(() => {
+    const sorted = sortSubagentBranches(subagentTree);
+    const allFlat = flattenSubagentNodes(sorted);
+    const activeCnt = allFlat.filter((n) => n.isActive).length;
+    const totalCnt = allFlat.length;
+    const filtered = filterSubagentTree(sorted, { scope: subagentScope });
+    return {
+      totalCount: totalCnt,
+      activeCount: activeCnt,
+      historyCount: totalCnt - activeCnt,
+      visibleFlatNodes: flattenSubagentNodes(filtered),
+    };
+  }, [subagentScope, subagentTree]);
+
+  const hasLiveSecondCounter =
+    Boolean(liveSession.workingTyping) ||
+    activeCount > 0 ||
+    liveSession.pendingTimers.length > 0;
 
   useEffect(() => {
-    setLiveNowMs(Date.now());
+    const prev = prevWindowActivityRef.current;
+    prevWindowActivityRef.current = windowActivity;
+    if (windowActivity === 'active' && prev !== 'active') {
+      setLiveNowMs(Date.now());
+    }
+    if (windowActivity !== 'active') return;
+    const intervalMs = hasLiveSecondCounter ? 1_000 : 30_000;
     const timerId = window.setInterval(() => {
       setLiveNowMs(Date.now());
-    }, 1_000);
+    }, intervalMs);
     return () => {
       window.clearInterval(timerId);
     };
-  }, []);
+  }, [windowActivity, hasLiveSecondCounter]);
 
   const referenceNowMs = liveNowMs;
 
@@ -100,20 +128,6 @@ export function LiveSessionTab({
     cacheStats.totalInputTokens > 0 ? cacheStats.cacheReadTokens / cacheStats.totalInputTokens : 0;
   const missedCostRatio =
     cacheStats.costUsd > 0 ? cacheStats.missedHalfCacheCostUsd / cacheStats.costUsd : 0;
-
-  const { totalCount, activeCount, historyCount, visibleFlatNodes } = useMemo(() => {
-    const sorted = sortSubagentBranches(subagentTree);
-    const allFlat = flattenSubagentNodes(sorted);
-    const activeCnt = allFlat.filter((n) => n.isActive).length;
-    const totalCnt = allFlat.length;
-    const filtered = filterSubagentTree(sorted, { scope: subagentScope });
-    return {
-      totalCount: totalCnt,
-      activeCount: activeCnt,
-      historyCount: totalCnt - activeCnt,
-      visibleFlatNodes: flattenSubagentNodes(filtered),
-    };
-  }, [subagentScope, subagentTree]);
 
   const toggleBrief = (childId: string) => {
     setExpandedBriefIds((prev) => {

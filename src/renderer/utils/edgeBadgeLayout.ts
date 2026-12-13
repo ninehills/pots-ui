@@ -170,12 +170,13 @@ function buildBadgeLabel(
     collapsedCount !== undefined && collapsedCount > 1 ? ` · ${collapsedCount}` : '';
   const label = `${prefix}${age}${suffix}`;
 
+  const activeDotExtra = edge.recencyTier === 'active' ? 8 : 0;
   const isMerged = Boolean(isBidirectionalMerged) || (collapsedCount !== undefined && collapsedCount > 1);
   const estimatedWidth = isMerged
-    ? Math.max(82, Math.min(104, label.length * 6.5 + 16))
+    ? Math.max(82, Math.min(112, label.length * 6.5 + 16 + activeDotExtra))
     : prefixKind !== 'none'
-      ? Math.max(74, Math.min(92, label.length * 6.5 + 14))
-      : Math.max(68, Math.min(82, label.length * 6.5 + 14));
+      ? Math.max(74, Math.min(100, label.length * 6.5 + 14 + activeDotExtra))
+      : Math.max(68, Math.min(90, label.length * 6.5 + 14 + activeDotExtra));
 
   return { label, width: Math.ceil(estimatedWidth) };
 }

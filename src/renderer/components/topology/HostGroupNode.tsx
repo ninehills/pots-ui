@@ -2,6 +2,7 @@ import { memo } from 'react';
 import type { Node, NodeProps } from '@xyflow/react';
 import { Loader2, RefreshCw, RotateCcw, Server } from 'lucide-react';
 import type { Host } from '../../types/pots';
+import { resolveHostCollectionPresentation } from '../../utils/hostCollection';
 
 export interface HostGroupNodeData extends Record<string, unknown> {
   readonly host: Host;
@@ -24,20 +25,57 @@ export const HostGroupNode = memo(function HostGroupNode({ data }: NodeProps<Hos
   const latencyPart = isLocal ? null : `${host.sshConfig?.latencyMs ?? 0}ms`;
   const connectionSummary = latencyPart ? `${addressPart} · ${latencyPart}` : addressPart;
 
-  const gatewayColor = restartingGateway
-    ? 'var(--status-restarting)'
-    : host.reachability === 'online'
-      ? 'var(--status-working)'
-      : host.reachability === 'degraded'
-        ? 'var(--status-waiting)'
-        : 'var(--status-offline)';
+  const collection = resolveHostCollectionPresentation(host);
+  const gatewayStoppedText = 'Gateway 未运行';
+  const gatewayRunningText = `Gateway 运行中 · PID ${host.gateway.pid ?? '-'} · v${host.gateway.version}`;
+
+  let statusDotColor: string;
+  let statusTextColor: string;
+  let statusLabel: string;
+  let statusTitle: string | undefined;
+
+  if (restartingGateway) {
+    statusDotColor = 'var(--status-restarting)';
+    statusTextColor = 'var(--status-restarting)';
+    statusLabel = 'Gateway 重启中...';
+  } else if (collection.isError) {
+    statusDotColor = 'var(--status-error)';
+    statusTextColor = 'var(--status-error)';
+    statusLabel = `采集失败 · ${collection.summary}`;
+    statusTitle = collection.tooltip;
+  } else if (collection.isDegraded) {
+    statusDotColor = 'var(--status-waiting)';
+    statusTextColor = host.gateway.running ? 'var(--status-working)' : 'var(--status-offline)';
+    statusLabel = host.gateway.running ? gatewayRunningText : gatewayStoppedText;
+    statusTitle = collection.tooltip;
+  } else if (host.gateway.running) {
+    statusDotColor = 'var(--status-working)';
+    statusTextColor = 'var(--status-working)';
+    statusLabel = gatewayRunningText;
+  } else {
+    statusDotColor = 'var(--status-offline)';
+    statusTextColor = 'var(--status-offline)';
+    statusLabel = gatewayStoppedText;
+  }
+
+  const restartDisabled = restartingGateway || collection.isError;
+  const restartTitle = collection.isError
+    ? `主机采集失败（${collection.summary}），暂不可重启 Gateway，请先点击「扫描」重试`
+    : `重启 ${host.alias} 主机 Gateway`;
 
   return (
     <div
+      data-host-collection-status={collection.status}
       className="w-full h-full rounded-xl transition-opacity duration-150 select-none flex flex-col"
       style={{
         backgroundColor: 'var(--bg-surface-subtle)',
-        border: isLocal ? '1.5px solid var(--border-default)' : '1.5px dashed var(--border-default)',
+        border: collection.isError
+          ? isLocal
+            ? '1.5px solid var(--status-error)'
+            : '1.5px dashed var(--status-error)'
+          : isLocal
+            ? '1.5px solid var(--border-default)'
+            : '1.5px dashed var(--border-default)',
         opacity: dimmed ? 0.25 : 1,
       }}
     >
@@ -49,7 +87,11 @@ export const HostGroupNode = memo(function HostGroupNode({ data }: NodeProps<Hos
         }}
       >
         <div className="flex items-center gap-2 min-w-0 flex-1">
-          <Server size={14} className="shrink-0" style={{ color: 'var(--accent-primary)' }} />
+          <Server
+            size={14}
+            className="shrink-0"
+            style={{ color: collection.isError ? 'var(--status-error)' : 'var(--accent-primary)' }}
+          />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 min-w-0">
               <span className="font-mono-tech text-xs font-semibold shrink-0" style={{ color: 'var(--text-primary)' }}>
@@ -82,16 +124,27 @@ export const HostGroupNode = memo(function HostGroupNode({ data }: NodeProps<Hos
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-1.5 text-[10px] font-mono-tech leading-tight mt-0.5">
-              <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: gatewayColor }} />
-              <span style={{ color: gatewayColor }}>
-                {restartingGateway
-                  ? 'Gateway 重启中...'
-                  : host.gateway.running
-                    ? `Gateway 运行中 · PID ${host.gateway.pid ?? '-'} · v${host.gateway.version}`
-                    : 'Gateway 未运行'}
+            <div className="flex items-center gap-1.5 text-[10px] font-mono-tech leading-tight mt-0.5 min-w-0">
+              <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: statusDotColor }} />
+              <span className="ellipsis-line min-w-0" style={{ color: statusTextColor }} title={statusTitle}>
+                {statusLabel}
               </span>
-              <span style={{ color: 'var(--text-muted)' }}>· {botCount} Bots</span>
+              {collection.isDegraded && (
+                <span
+                  className="rounded px-1 py-[1px] text-[9px] font-medium leading-tight shrink-0"
+                  style={{
+                    backgroundColor: 'var(--status-waiting-bg)',
+                    border: '1px solid var(--status-waiting)',
+                    color: 'var(--status-waiting)',
+                  }}
+                  title={collection.tooltip}
+                >
+                  同步异常（缓存）
+                </span>
+              )}
+              <span className="shrink-0" style={{ color: collection.isError ? 'var(--status-error)' : 'var(--text-muted)' }}>
+                {collection.isError ? '· 状态未知' : `· ${botCount} Bots`}
+              </span>
             </div>
           </div>
         </div>
@@ -117,18 +170,18 @@ export const HostGroupNode = memo(function HostGroupNode({ data }: NodeProps<Hos
           </button>
           <button
             type="button"
-            disabled={restartingGateway}
+            disabled={restartDisabled}
             onClick={(e) => {
               e.stopPropagation();
               onRestartGateway(host.id);
             }}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             style={{
               backgroundColor: 'var(--bg-surface-subtle)',
               border: '1px solid var(--border-default)',
               color: 'var(--text-primary)',
             }}
-            title={`重启 ${host.alias} 主机 Gateway`}
+            title={restartTitle}
           >
             {restartingGateway ? <Loader2 size={11} className="animate-spin" /> : <RotateCcw size={11} />}
             重启 Gateway

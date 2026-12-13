@@ -434,7 +434,11 @@ export const TopologyEdgeComponent = memo(function TopologyEdgeComponent({
           strokeDasharray="10 86"
           pointerEvents="none"
           opacity={hovered ? 1 : 0.92}
-          className="pots-edge-pulse"
+          className={
+            hovered || previewHighlighted
+              ? 'pots-edge-pulse pots-edge-pulse--interactive'
+              : 'pots-edge-pulse'
+          }
         />
       )}
 
@@ -458,9 +462,16 @@ export const TopologyEdgeComponent = memo(function TopologyEdgeComponent({
               height: badgePlacement.height,
               ...badgeStyle,
             }}
-            className="font-mono-tech inline-flex items-center justify-center rounded-full px-1.5 text-[10px] font-medium leading-none whitespace-nowrap cursor-pointer select-none transition-[color,background-color,border-color,opacity,box-shadow] duration-150"
+            className="font-mono-tech inline-flex items-center justify-center gap-1 rounded-full px-1.5 text-[10px] font-medium leading-none whitespace-nowrap cursor-pointer select-none transition-[color,background-color,border-color,opacity,box-shadow] duration-150"
           >
-            {badgePlacement.label}
+            {recencyTier === 'active' && (
+              <span
+                className="w-[4px] h-[4px] rounded-full shrink-0"
+                style={{ backgroundColor: pathwayColors.stroke }}
+                aria-hidden="true"
+              />
+            )}
+            <span>{badgePlacement.label}</span>
           </button>
         </EdgeLabelRenderer>
       )}

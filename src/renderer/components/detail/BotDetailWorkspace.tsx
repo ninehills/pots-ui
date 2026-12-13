@@ -21,6 +21,7 @@ import type {
   TokenUsageMetric,
   TraceFocusIntent,
   TraceReturnContext,
+  WindowActivityState,
 } from '../../types/pots';
 import { StatusPill } from '../common/StatusBadge';
 import { HistoryAndTraceTab } from './HistoryAndTraceTab';
@@ -37,6 +38,7 @@ interface BotDetailWorkspaceProps {
   readonly allBots: readonly Bot[];
   readonly allInterBotMessages: readonly InterBotMessage[];
   readonly globalTokenUsage: TokenUsageMetric;
+  readonly windowActivity: WindowActivityState;
   readonly activeTab: DetailTabKey;
   readonly fullWidth: boolean;
   readonly widthPx: number;
@@ -86,6 +88,7 @@ export function BotDetailWorkspace({
   allBots,
   allInterBotMessages,
   globalTokenUsage,
+  windowActivity,
   activeTab,
   fullWidth,
   widthPx,
@@ -258,6 +261,7 @@ export function BotDetailWorkspace({
                 bot={bot}
                 liveSession={detail.liveSession}
                 subagentTree={detail.subagentTree}
+                windowActivity={windowActivity}
                 definitionError={detail.config.definitionError}
                 onJumpToTrace={(traceId) => onJumpToTrace(traceId, { sourceTab: 'live' })}
                 onInspectSubagent={onInspectSubagent}
