@@ -10,6 +10,7 @@ export const REPO_ROOT = path.resolve(CURRENT_DIR, '../../..');
 export interface LaunchPotsOptions {
   readonly env?: Readonly<Record<string, string>>;
   readonly viewport?: { readonly width: number; readonly height: number };
+  readonly userDataDir?: string;
 }
 
 export interface PotsElectronSession {
@@ -58,7 +59,11 @@ export async function waitForLayoutSettled(page: Page, delayMs = 350): Promise<v
 }
 
 export async function launchPotsElectron(options?: LaunchPotsOptions): Promise<PotsElectronSession> {
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pots-ui-e2e-userdata-'));
+  const ownsUserDataDir = !options?.userDataDir;
+  const userDataDir = options?.userDataDir
+    ? path.resolve(options.userDataDir)
+    : fs.mkdtempSync(path.join(os.tmpdir(), 'pots-ui-e2e-userdata-'));
+  fs.mkdirSync(userDataDir, { recursive: true });
   const viewport = options?.viewport ?? { width: 1440, height: 900 };
 
   const childEnv: Record<string, string> = {};
@@ -141,7 +146,9 @@ export async function launchPotsElectron(options?: LaunchPotsOptions): Promise<P
     try {
       await app.close();
     } finally {
-      fs.rmSync(userDataDir, { recursive: true, force: true });
+      if (ownsUserDataDir) {
+        fs.rmSync(userDataDir, { recursive: true, force: true });
+      }
     }
   };
 
