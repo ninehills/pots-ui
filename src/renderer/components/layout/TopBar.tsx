@@ -1,4 +1,4 @@
-import { BarChart3, Moon, Network, Server, Sun } from 'lucide-react';
+import { BarChart3, Lock, LogOut, Moon, Network, Server, Sun } from 'lucide-react';
 import type {
   Bot,
   BotRuntimeStatus,
@@ -12,11 +12,14 @@ interface TopBarProps {
   readonly bots: readonly Bot[];
   readonly viewMode: PrimaryViewMode;
   readonly theme: ThemeMode;
+  readonly readOnly: boolean;
+  readonly authRequired: boolean;
   readonly activeStatusFilter: BotRuntimeStatus | 'all';
   readonly onChangeViewMode: (mode: PrimaryViewMode) => void;
   readonly onSelectStatusFilter: (status: BotRuntimeStatus) => void;
   readonly onOpenHostManager: () => void;
   readonly onToggleTheme: () => void;
+  readonly onLogout?: () => void;
 }
 
 interface HealthCounterItem {
@@ -32,11 +35,14 @@ export function TopBar({
   bots,
   viewMode,
   theme,
+  readOnly,
+  authRequired,
   activeStatusFilter,
   onChangeViewMode,
   onSelectStatusFilter,
   onOpenHostManager,
   onToggleTheme,
+  onLogout,
 }: TopBarProps) {
   const healthItems: readonly HealthCounterItem[] = [
     {
@@ -88,23 +94,39 @@ export function TopBar({
           >
             P
           </div>
-          <div className="flex items-baseline gap-1.5">
+          <div className="flex items-center gap-1.5">
             <span
               className="font-mono-tech text-sm font-semibold tracking-tight"
               style={{ color: 'var(--text-primary)' }}
             >
               pots-ui
             </span>
-            <span
-              className="hidden 2xl:inline text-[11px] font-medium px-1.5 py-0.5 rounded"
-              style={{
-                backgroundColor: 'var(--bg-surface-subtle)',
-                border: '1px solid var(--border-subtle)',
-                color: 'var(--text-secondary)',
-              }}
-            >
-              只读观测台
-            </span>
+            {readOnly ? (
+              <span
+                data-testid="topbar-readonly-badge"
+                className="inline-flex items-center gap-1 text-[11px] font-medium px-1.5 py-0.5 rounded whitespace-nowrap shrink-0"
+                style={{
+                  backgroundColor: 'var(--status-waiting-bg)',
+                  border: '1px solid var(--status-waiting)',
+                  color: 'var(--status-waiting)',
+                }}
+                title="当前实例处于只读锁定模式（POTS_UI_READ_ONLY=1），已禁止配置修改与宿主重启操作"
+              >
+                <Lock size={11} aria-hidden="true" />
+                只读锁定
+              </span>
+            ) : (
+              <span
+                className="hidden 2xl:inline text-[11px] font-medium px-1.5 py-0.5 rounded"
+                style={{
+                  backgroundColor: 'var(--bg-surface-subtle)',
+                  border: '1px solid var(--border-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                只读观测台
+              </span>
+            )}
           </div>
         </div>
 
@@ -220,6 +242,25 @@ export function TopBar({
           {theme === 'light' ? <Moon size={13} /> : <Sun size={13} />}
           <span>{theme === 'light' ? '暗色' : '亮色'}</span>
         </button>
+
+        {authRequired && onLogout && (
+          <button
+            type="button"
+            onClick={onLogout}
+            data-testid="topbar-logout-button"
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              border: '1px solid var(--border-default)',
+              color: 'var(--text-secondary)',
+            }}
+            title="退出当前登录会话"
+            aria-label="退出登录"
+          >
+            <LogOut size={13} aria-hidden="true" />
+            <span>退出</span>
+          </button>
+        )}
       </div>
     </header>
   );
