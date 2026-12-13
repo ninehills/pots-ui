@@ -208,7 +208,11 @@ body,
 }
 
 :root[data-window-activity="hidden"] *,
-:root[data-window-activity="unfocused"] * {
+:root[data-window-activity="hidden"] *::before,
+:root[data-window-activity="hidden"] *::after,
+:root[data-window-activity="unfocused"] *,
+:root[data-window-activity="unfocused"] *::before,
+:root[data-window-activity="unfocused"] *::after {
   animation-play-state: paused !important;
 }
 

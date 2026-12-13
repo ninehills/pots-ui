@@ -1,12 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { potsAdapter } from '../services/potsAdapter';
 import type { WindowActivityState } from '../types/pots';
 
-const ACTIVITY_STRICTNESS: Readonly<Record<WindowActivityState, number>> = {
-  active: 0,
-  unfocused: 1,
-  hidden: 2,
-};
+function readBrowserVisibilityHidden(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+}
 
 function readBrowserWindowActivity(): WindowActivityState {
   if (typeof document === 'undefined') return 'active';
@@ -19,14 +17,16 @@ export function mergeStrictWindowActivity(
   browserState: WindowActivityState,
 ): WindowActivityState {
   if (nativeState === null) return browserState;
-  return ACTIVITY_STRICTNESS[nativeState] >= ACTIVITY_STRICTNESS[browserState]
-    ? nativeState
-    : browserState;
+  // Once native BrowserWindow state is available, it is authoritative for focus so transient
+  // cross-process focus lag or DevTools/titlebar focus cannot pin the renderer in 'unfocused'.
+  const browserVisibilityHidden = browserState === 'hidden';
+  return nativeState === 'hidden' || browserVisibilityHidden ? 'hidden' : nativeState;
 }
 
 export function useWindowActivity(): WindowActivityState {
   const [browserState, setBrowserState] = useState<WindowActivityState>(readBrowserWindowActivity);
   const [nativeState, setNativeState] = useState<WindowActivityState | null>(null);
+  const nativeReadyRef = useRef(false);
 
   const windowActivity = mergeStrictWindowActivity(nativeState, browserState);
 
@@ -37,36 +37,46 @@ export function useWindowActivity(): WindowActivityState {
   useEffect(() => {
     let disposed = false;
 
-    const syncBrowserState = () => {
+    const syncVisibilityState = () => {
+      if (nativeReadyRef.current) {
+        setBrowserState(readBrowserVisibilityHidden() ? 'hidden' : 'active');
+        return;
+      }
       setBrowserState(readBrowserWindowActivity());
     };
 
-    document.addEventListener('visibilitychange', syncBrowserState);
-    window.addEventListener('focus', syncBrowserState);
-    window.addEventListener('blur', syncBrowserState);
+    const syncFallbackFocusState = () => {
+      if (nativeReadyRef.current) return;
+      setBrowserState(readBrowserWindowActivity());
+    };
+
+    document.addEventListener('visibilitychange', syncVisibilityState);
+    window.addEventListener('focus', syncFallbackFocusState);
+    window.addEventListener('blur', syncFallbackFocusState);
 
     void potsAdapter
       .getWindowActivity?.()
       .then((snapshot) => {
         if (disposed) return;
+        nativeReadyRef.current = true;
         setNativeState(snapshot.state);
-        // Re-read browser focus/visibility synchronously to avoid stale state when focus shifts during IPC startup.
-        syncBrowserState();
+        syncVisibilityState();
       })
       .catch(() => {
         // Fallback to browser visibility/focus state when native IPC query fails.
       });
 
     const unsubscribe = potsAdapter.onWindowActivityChanged?.((snapshot) => {
+      nativeReadyRef.current = true;
       setNativeState(snapshot.state);
-      syncBrowserState();
+      syncVisibilityState();
     });
 
     return () => {
       disposed = true;
-      document.removeEventListener('visibilitychange', syncBrowserState);
-      window.removeEventListener('focus', syncBrowserState);
-      window.removeEventListener('blur', syncBrowserState);
+      document.removeEventListener('visibilitychange', syncVisibilityState);
+      window.removeEventListener('focus', syncFallbackFocusState);
+      window.removeEventListener('blur', syncFallbackFocusState);
       unsubscribe?.();
     };
   }, []);

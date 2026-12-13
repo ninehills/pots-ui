@@ -543,7 +543,16 @@ function TopologyCanvasInner({
       const rect = layout.hostRects.get(host.id);
       if (!rect) continue;
       const hostBots = bots.filter((b) => b.hostId === host.id);
-      const anyMatched = hostBots.some((b) => matchedBotIds.has(b.id));
+      const isSelectedErrorOrEmptyHost =
+        !selectedBotId &&
+        !selectedChannelId &&
+        filters.hostId === host.id &&
+        (host.collectionStatus === 'error' ||
+          (hostBots.length === 0 &&
+            filters.status === 'all' &&
+            filters.channelPlatform === 'all'));
+      const anyMatched =
+        isSelectedErrorOrEmptyHost || hostBots.some((b) => matchedBotIds.has(b.id));
       result.push({
         id: `host-${host.id}`,
         type: 'hostGroup',
@@ -598,6 +607,9 @@ function TopologyCanvasInner({
   }, [
     bots,
     channels,
+    filters.channelPlatform,
+    filters.hostId,
+    filters.status,
     hosts,
     isFocusMode,
     layout,
@@ -900,6 +912,15 @@ function TopologyCanvasInner({
         if (filteredNodes.length > 0) {
           void reactFlow.fitView({
             nodes: filteredNodes,
+            padding: safePadding,
+            maxZoom: 1.05,
+            duration: 220,
+          });
+          return;
+        }
+        if (filters.hostId !== 'all') {
+          void reactFlow.fitView({
+            nodes: [{ id: `host-${filters.hostId}` }],
             padding: safePadding,
             maxZoom: 1.05,
             duration: 220,

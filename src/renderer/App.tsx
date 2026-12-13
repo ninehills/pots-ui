@@ -41,9 +41,11 @@ interface RefreshClusterOptions {
   readonly includeGlobalTokens?: boolean;
   readonly includeRuntimeConfig?: boolean;
   readonly includeSshCandidates?: boolean;
+  readonly waitForInFlight?: boolean;
 }
 
 const FOREGROUND_RESUME_MIN_GAP_MS = 1_500;
+const LOCAL_MUTATION_EVENT_ECHO_WINDOW_MS = 500;
 
 type PendingConfirmAction =
   | { readonly kind: 'restart-bot'; readonly botId: string }
@@ -120,6 +122,9 @@ export function App() {
   const [toasts, setToasts] = useState<readonly ToastMessage[]>([]);
 
   const refreshInFlightRef = useRef(false);
+  const refreshInFlightPromiseRef = useRef<Promise<void> | null>(null);
+  const localMutationInFlightCountRef = useRef(0);
+  const lastLocalMutationCompletedAtRef = useRef(0);
   const initialLoadedRef = useRef(false);
   const lastRefreshAtRef = useRef(0);
   const windowActivity = useWindowActivity();
@@ -154,76 +159,117 @@ export function App() {
 
   const refreshCluster = useCallback(
     async (silent = false, options?: RefreshClusterOptions) => {
-      if (refreshInFlightRef.current) return;
-      refreshInFlightRef.current = true;
-      const isFullRefresh = !silent || !initialLoadedRef.current;
-      const includeRuntimeConfig = options?.includeRuntimeConfig ?? isFullRefresh;
-      const needsTokensForActiveView =
-        viewModeRef.current === 'global-tokens' ||
-        (selectedBotIdRef.current !== null && activeDetailTabRef.current === 'tokens');
-      const includeGlobalTokens =
-        options?.includeGlobalTokens ?? (isFullRefresh || needsTokensForActiveView);
-      const includeSshCandidates =
-        options?.includeSshCandidates ?? (isFullRefresh || hostManagerOpenRef.current);
-
-      try {
-        const [cfg, snapshot, globalTokens, interBot, candidates] = await Promise.all([
-          includeRuntimeConfig ? potsAdapter.getRuntimeConfig() : Promise.resolve(null),
-          potsAdapter.getClusterSnapshot(),
-          includeGlobalTokens ? potsAdapter.getGlobalTokensMetric() : Promise.resolve(null),
-          potsAdapter.getAllInterBotMessages(),
-          includeSshCandidates ? potsAdapter.getSshCandidates() : Promise.resolve(null),
-        ]);
-        if (cfg !== null) {
-          setRuntimeConfig(cfg);
-        }
-        setHosts(snapshot.hosts);
-        setBots(snapshot.bots);
-        setChannels(snapshot.channels);
-        setEdges(snapshot.edges);
-        if (globalTokens !== null) {
-          setGlobalTokenUsage(globalTokens);
-        }
-        setAllInterBotMessages(interBot);
-        if (candidates !== null) {
-          setSshCandidates(candidates);
-        }
-        initialLoadedRef.current = true;
-        setInitialLoaded(true);
-        lastRefreshAtRef.current = Date.now();
-
-        const currentBotId = selectedBotIdRef.current;
-        if (currentBotId && snapshot.bots.some((b) => b.id === currentBotId)) {
-          try {
-            const updatedDetail = await potsAdapter.getBotDetail(currentBotId);
-            if (selectedBotIdRef.current === currentBotId) {
-              setBotDetail(updatedDetail);
-            }
-          } catch {
-            // Keep last valid detail on transient refresh error
-          }
-        }
-
-        const currentChannelId = selectedChannelIdRef.current;
-        if (currentChannelId && snapshot.channels.some((c) => c.id === currentChannelId)) {
-          try {
-            const updatedOverview = await potsAdapter.getChannelOverview(currentChannelId);
-            if (selectedChannelIdRef.current === currentChannelId) {
-              setChannelOverview(updatedOverview);
-            }
-          } catch {
-            // Keep last valid overview on transient refresh error
-          }
-        }
-      } catch (err: unknown) {
-        if (!silent) {
-          pushToast('error', '集群数据刷新失败', formatErrorMessage(err));
-        }
-      } finally {
-        refreshInFlightRef.current = false;
+      while (refreshInFlightRef.current) {
+        if (!options?.waitForInFlight) return;
+        const pending = refreshInFlightPromiseRef.current;
+        if (!pending) return;
+        await pending;
       }
+
+      refreshInFlightRef.current = true;
+      const run = (async () => {
+        const isFullRefresh = !silent || !initialLoadedRef.current;
+        const includeRuntimeConfig = options?.includeRuntimeConfig ?? isFullRefresh;
+        const needsTokensForActiveView =
+          viewModeRef.current === 'global-tokens' ||
+          (selectedBotIdRef.current !== null && activeDetailTabRef.current === 'tokens');
+        const includeGlobalTokens =
+          options?.includeGlobalTokens ?? (isFullRefresh || needsTokensForActiveView);
+        const includeSshCandidates =
+          options?.includeSshCandidates ?? (isFullRefresh || hostManagerOpenRef.current);
+
+        try {
+          const [cfg, snapshot, globalTokens, interBot, candidates] = await Promise.all([
+            includeRuntimeConfig ? potsAdapter.getRuntimeConfig() : Promise.resolve(null),
+            potsAdapter.getClusterSnapshot(),
+            includeGlobalTokens ? potsAdapter.getGlobalTokensMetric() : Promise.resolve(null),
+            potsAdapter.getAllInterBotMessages(),
+            includeSshCandidates ? potsAdapter.getSshCandidates() : Promise.resolve(null),
+          ]);
+          if (cfg !== null) {
+            setRuntimeConfig(cfg);
+          }
+          setHosts(snapshot.hosts);
+          setBots(snapshot.bots);
+          setChannels(snapshot.channels);
+          setEdges(snapshot.edges);
+          if (globalTokens !== null) {
+            setGlobalTokenUsage(globalTokens);
+          }
+          setAllInterBotMessages(interBot);
+          if (candidates !== null) {
+            setSshCandidates(candidates);
+          }
+          initialLoadedRef.current = true;
+          setInitialLoaded(true);
+          lastRefreshAtRef.current = Date.now();
+
+          const currentBotId = selectedBotIdRef.current;
+          if (currentBotId && snapshot.bots.some((b) => b.id === currentBotId)) {
+            try {
+              const updatedDetail = await potsAdapter.getBotDetail(currentBotId);
+              if (selectedBotIdRef.current === currentBotId) {
+                setBotDetail(updatedDetail);
+              }
+            } catch {
+              // Keep last valid detail on transient refresh error
+            }
+          }
+
+          const currentChannelId = selectedChannelIdRef.current;
+          if (currentChannelId && snapshot.channels.some((c) => c.id === currentChannelId)) {
+            try {
+              const updatedOverview = await potsAdapter.getChannelOverview(currentChannelId);
+              if (selectedChannelIdRef.current === currentChannelId) {
+                setChannelOverview(updatedOverview);
+              }
+            } catch {
+              // Keep last valid overview on transient refresh error
+            }
+          }
+        } catch (err: unknown) {
+          if (!silent) {
+            pushToast('error', '集群数据刷新失败', formatErrorMessage(err));
+          }
+        } finally {
+          refreshInFlightRef.current = false;
+          refreshInFlightPromiseRef.current = null;
+        }
+      })();
+
+      refreshInFlightPromiseRef.current = run;
+      await run;
     },
     [pushToast],
+  );
+
+  // Suppress redundant full refreshes echoed by main-process EVENT_CLUSTER_UPDATED
+  // during and immediately after a renderer-initiated mutation.
+  const runClusterMutation = useCallback(
+    async <T,>(
+      mutation: () => Promise<T>,
+      options?: { readonly refreshOnError?: boolean },
+    ): Promise<T> => {
+      localMutationInFlightCountRef.current += 1;
+      try {
+        const result = await mutation();
+        await refreshCluster(false, { waitForInFlight: true });
+        lastLocalMutationCompletedAtRef.current = Date.now();
+        return result;
+      } catch (err: unknown) {
+        if (options?.refreshOnError) {
+          await refreshCluster(true, { waitForInFlight: true });
+          lastLocalMutationCompletedAtRef.current = Date.now();
+        }
+        throw err;
+      } finally {
+        localMutationInFlightCountRef.current = Math.max(
+          0,
+          localMutationInFlightCountRef.current - 1,
+        );
+      }
+    },
+    [refreshCluster],
   );
 
   useEffect(() => {
@@ -236,9 +282,12 @@ export function App() {
 
   useEffect(() => {
     const unsubscribe = potsAdapter.onClusterUpdated?.(() => {
-      if (windowActivityRef.current !== 'hidden') {
-        void refreshCluster(true);
+      if (windowActivityRef.current === 'hidden') return;
+      if (refreshInFlightRef.current || localMutationInFlightCountRef.current > 0) return;
+      if (Date.now() - lastLocalMutationCompletedAtRef.current < LOCAL_MUTATION_EVENT_ECHO_WINDOW_MS) {
+        return;
       }
+      void refreshCluster(true);
     });
     return () => {
       unsubscribe?.();
@@ -528,8 +577,7 @@ export function App() {
   const handleUpdateLocalPotsHomes = useCallback(
     async (homes: readonly string[]) => {
       try {
-        await potsAdapter.updateRuntimeConfig({ localPotsHomes: homes });
-        await refreshCluster(false);
+        await runClusterMutation(() => potsAdapter.updateRuntimeConfig({ localPotsHomes: homes }));
         setFitTrigger((n) => n + 1);
         pushToast(
           'success',
@@ -540,7 +588,7 @@ export function App() {
         pushToast('error', '更新本地路径失败', formatErrorMessage(err));
       }
     },
-    [pushToast, refreshCluster],
+    [pushToast, runClusterMutation],
   );
 
   const handleChangeFilters = useCallback(
@@ -658,8 +706,7 @@ export function App() {
       if (scanningHostIds.has(scanKey)) return;
       setScanningHostIds((prev) => new Set(prev).add(scanKey));
       try {
-        const result = await potsAdapter.scanLocalPots(hostId);
-        await refreshCluster(false);
+        const result = await runClusterMutation(() => potsAdapter.scanLocalPots(hostId));
         pushToast(
           'success',
           `${result.host.alias} 扫描完成`,
@@ -675,7 +722,7 @@ export function App() {
         });
       }
     },
-    [pushToast, refreshCluster, scanningHostIds],
+    [pushToast, runClusterMutation, scanningHostIds],
   );
 
   const handleConfirmAction = useCallback(async () => {
@@ -690,8 +737,9 @@ export function App() {
         prev.map((b) => (b.id === action.botId ? { ...b, status: 'restarting' } : b)),
       );
       try {
-        const updated = await potsAdapter.restartBot(action.botId);
-        await refreshCluster(false);
+        const updated = await runClusterMutation(() => potsAdapter.restartBot(action.botId), {
+          refreshOnError: true,
+        });
         pushToast(
           'success',
           `${updated.name} 已完成重启`,
@@ -700,7 +748,6 @@ export function App() {
             : 'control.sock 响应正常，已恢复在线状态',
         );
       } catch (err: unknown) {
-        await refreshCluster(true);
         pushToast('error', `重启 Bot 失败：${target.name}`, formatErrorMessage(err));
       }
       return;
@@ -714,17 +761,16 @@ export function App() {
         prev.map((b) => (b.hostId === action.hostId ? { ...b, status: 'restarting' } : b)),
       );
       try {
-        const { host: updatedHost, updatedBots } = await potsAdapter.restartHostGateway(
-          action.hostId,
+        const { host: updatedHost, updatedBots } = await runClusterMutation(
+          () => potsAdapter.restartHostGateway(action.hostId),
+          { refreshOnError: true },
         );
-        await refreshCluster(false);
         pushToast(
           'success',
           `${updatedHost.alias} Gateway 重启完成`,
           `新 PID ${updatedHost.gateway.pid ?? '-'}，下属 ${updatedBots.length} 个 Bot 已恢复响应`,
         );
       } catch (err: unknown) {
-        await refreshCluster(true);
         pushToast('error', `重启 Gateway 失败：${host.alias}`, formatErrorMessage(err));
       } finally {
         setRestartingGatewayHostIds((prev) => {
@@ -743,20 +789,18 @@ export function App() {
         if (selectedBot && selectedBot.hostId === action.hostId) {
           handleClearSelection();
         }
-        await potsAdapter.removeSshHost(action.hostId);
-        await refreshCluster(false);
+        await runClusterMutation(() => potsAdapter.removeSshHost(action.hostId));
         setFitTrigger((n) => n + 1);
         pushToast('info', `已移除远端主机 ${host.alias}`, '相关 Bot 节点与拓扑连线已同步卸载');
       } catch (err: unknown) {
         pushToast('error', `移除主机失败：${host.alias}`, formatErrorMessage(err));
       }
     }
-  }, [bots, handleClearSelection, hosts, pendingConfirm, pushToast, refreshCluster, selectedBot]);
+  }, [bots, handleClearSelection, hosts, pendingConfirm, pushToast, runClusterMutation, selectedBot]);
 
   const handleAddSshHost = useCallback(
     async (input: SshConnectionInput) => {
-      const { host, addedBots } = await potsAdapter.addSshHost(input);
-      await refreshCluster(false);
+      const { host, addedBots } = await runClusterMutation(() => potsAdapter.addSshHost(input));
       setViewMode('topology');
       setFitTrigger((n) => n + 1);
       pushToast(
@@ -765,7 +809,7 @@ export function App() {
         `同步发现 ${addedBots.length} 个 Bot (${addedBots.map((b) => b.name).join(', ')})，已更新拓扑画布`,
       );
     },
-    [pushToast, refreshCluster],
+    [pushToast, runClusterMutation],
   );
 
   const confirmModalSpec = useMemo(() => {
