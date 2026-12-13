@@ -7,7 +7,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?logo=typescript)](tsconfig.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-`pots-ui` is an Electron desktop observability console and restricted host operations client for multi-host [Pots (`pi-durable-bot`)](https://github.com/Crokily/pi-durable-bot) bot fleets. It directly scans local `$POTS_HOME` directories and remote SSH hosts in read-only mode, visualizes expanded channel-to-bot and inter-bot topologies with activity-tiered edges, inspects deep conversation turns, 7-state multi-level subagent trees, paginated 7-day `gw_spans` traces, and `Models.dev`-backed equivalent token cost analytics, and provides scoped restart controls without editing bot definitions or reading secret files.
+`pots-ui` is an observability console and restricted host operations client for multi-host [Pots (`pi-durable-bot`)](https://github.com/Crokily/pi-durable-bot) bot fleets, available as both an Electron desktop application and a standalone Node.js / Docker web server. It directly scans local `$POTS_HOME` directories and remote SSH hosts in read-only mode, visualizes expanded channel-to-bot and inter-bot topologies with activity-tiered edges, inspects deep conversation turns, 7-state multi-level subagent trees, paginated 7-day `gw_spans` traces, and `Models.dev`-backed equivalent token cost analytics, and provides scoped restart controls without editing bot definitions or reading secret files.
 
 ---
 
@@ -74,11 +74,13 @@ Manages multiple local `$POTS_HOME` scan paths, recursively parses `~/.ssh/confi
 - **Zero-Native-Addon Read-Only SQLite**: Uses Node.js `>= 24` built-in `node:sqlite` (`DatabaseSync`) inside Electron 45. Every snapshot opens a short-lived `{ readOnly: true, timeout: 3000 }` transaction and closes immediately in `finally` to avoid blocking Gateway WAL checkpoints.
 - **Zero-Plugin SSH Collection**: Invokes system `/usr/bin/ssh` using an argument array (`BatchMode=yes`, strict allowlist validation against option injection and path traversal) and pipes an ephemeral read-only probe script (including the shared pricing module and active catalog snapshot) to the remote host's Node.js `>= 24` binary. No daemon or file is installed on remote hosts.
 - **Dual-Layer Redaction (`[secret]`)**: Never opens files in `$POTS_HOME/secrets/`. All outbound payloads pass through structured key-name and credential-pattern masking (`sk-*`, `xox*-*`, `ghp_*`, `AIza*`, `Bearer`, PEM blocks) and replace the local home prefix with `~`.
-- **Electron Process Isolation & Production Guard**: Enforces `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, strict CSP (`connect-src 'none'` in renderer; `Models.dev` sync runs exclusively in the main process), and blocked external navigation. Under `POTS_UI_PROTECT_REAL_HOME=1` or `POTS_UI_TEST_MODE=1`, restart operations targeting the default local `~/.pots` are rejected at the main-process boundary (`ERR_PROTECTED_PRODUCTION_HOME`).
+- **Electron & Standalone Web Server Dual Runtime**: Shares the same pure-Node backend core (`PotsBackendService`). Desktop mode enforces `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, and `connect-src 'none'`; web server mode runs on Node `>= 24` built-in `node:http` + SSE (`GET /api/events`) with zero extra npm runtime dependencies, optional `POTS_UI_AUTH_TOKEN` (`SHA-256` + `timingSafeEqual`, `HttpOnly; SameSite=Strict` cookie or `Bearer` header), and `POTS_UI_READ_ONLY=1` write/restart blocking. Under `POTS_UI_PROTECT_REAL_HOME=1` or `POTS_UI_TEST_MODE=1`, restart operations targeting the default local `~/.pots` are rejected (`ERR_PROTECTED_PRODUCTION_HOME`).
+- **Non-Destructive Read-Only `.ssh` Runtime Sandbox**: When `POTS_UI_SSH_DIR` is mounted read-only (for example in Docker), `pots-ui` projects SSH config and key files into an ephemeral `0700`/`0600` runtime sandbox in `os.tmpdir()` without modifying the source directory, injects `IgnoreUnknown UseKeychain,AddKeysToAgent`, rewrites host-specific `.ssh` paths, uses a writable sandbox `known_hosts` (`StrictHostKeyChecking=accept-new`), folds displayed paths back to `~/.ssh/<file>`, and removes the sandbox on exit.
 
 Detailed specifications:
 - Product Requirements: [`docs/prd/pots-ui-prd.md`](docs/prd/pots-ui-prd.md)
 - Technical Architecture & IPC RFC: [`docs/rfc/pots-ui-electron-rfc.md`](docs/rfc/pots-ui-electron-rfc.md)
+- Startup Gate & Standalone Node / Docker Server RFC: [`docs/rfc/pots-ui-server-and-startup-gate-rfc.md`](docs/rfc/pots-ui-server-and-startup-gate-rfc.md)
 
 ---
 
@@ -106,11 +108,14 @@ npm run dev
 ### Build, Test & Package
 
 ```bash
-# Static TypeScript type checking (main + renderer)
+# Static TypeScript type checking (main + server + renderer)
 npm run typecheck
 
-# Production build (main ESM, bundled sandbox-safe CJS preload, Vite renderer)
+# Production build (main ESM, standalone server ESM, CJS preload, Vite renderer)
 npm run build
+
+# Start standalone HTTP web server (default http://127.0.0.1:18148)
+npm run start:server
 
 # Automated integration tests (Vitest + isolated temporary $POTS_HOME fixtures)
 npm run test:integration
@@ -122,17 +127,52 @@ npm run test:e2e
 npm run pack
 ```
 
+### Standalone Node Server & Docker Deployment
+
+You can deploy `pots-ui` as a headless web server on any Linux/macOS host or container without Electron:
+
+```bash
+# Build and launch with Docker Compose (mounts host ~/.ssh read-only)
+POTS_UI_AUTH_TOKEN="replace-with-strong-token" docker compose up -d --build
+
+# Optional: enable strict read-only mode (disables config edits and bot/gateway restarts)
+POTS_UI_AUTH_TOKEN="replace-with-strong-token" POTS_UI_READ_ONLY=1 docker compose up -d
+```
+
+Or run the multi-stage Docker image directly:
+
+```bash
+docker build -t pots-ui:latest .
+docker run -d --name pots-ui \
+  --security-opt no-new-privileges:true \
+  -p 18148:18148 \
+  -e POTS_UI_AUTH_TOKEN="replace-with-strong-token" \
+  -e POTS_UI_READ_ONLY=0 \
+  -v "${HOME}/.ssh:/mnt/host-ssh:ro" \
+  -v pots-ui-data:/data/pots-ui \
+  pots-ui:latest
+```
+
+- **Read-only `.ssh` mount safety**: The host `.ssh` directory is mounted at `/mnt/host-ssh:ro`. `pots-ui` never mutates the mounted directory and never persists private keys into `/data/pots-ui`; it builds a process-scoped `0700`/`0600` runtime sandbox in `/tmp` and deletes it on shutdown.
+- **Health check**: `GET /api/health` returns `{ "ok": true, "status": "healthy", "authRequired": ..., "readOnly": ... }` without exposing hostnames or paths.
+
 ### Runtime Environment Variables
 
-| Variable | Description |
-| :--- | :--- |
-| `POTS_UI_LOCAL_HOMES` | Override local `$POTS_HOME` paths (JSON array or path-delimiter separated list) |
-| `POTS_UI_USER_DATA_DIR` | Override configuration & pricing cache directory (`pots-ui-config.json`, `ssh-hosts.json`, `models-dev-cache.json`) |
-| `POTS_UI_SSH_CONFIG_PATH` | Override OpenSSH config path (default `~/.ssh/config`) |
-| `POTS_UI_PROTECT_REAL_HOME` | Set to `1` to block `restartBot` and `restartHostGateway` against default `~/.pots` |
-| `POTS_UI_MODELS_DEV_URL` | Override `Models.dev` v1 catalog endpoint URL (default `https://models.dev/api.json`) |
-| `POTS_UI_MODELS_DEV_V2_URL` | Override `Models.dev` v2 decision-classifier pricing endpoint URL |
-| `POTS_UI_DISABLE_REMOTE_PRICING` | Set to `1` to disable outbound `Models.dev` fetches and use local cache + built-in fallback rates only |
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `POTS_UI_HOST` | `127.0.0.1` (Docker: `0.0.0.0`) | HTTP server bind address |
+| `POTS_UI_PORT` / `PORT` | `18148` | HTTP server listen port (`POTS_UI_PORT` takes precedence over `PORT`) |
+| `POTS_UI_AUTH_TOKEN` | unset | Non-empty token enables Web login gate and `/api/*` authentication (Cookie or `Bearer`) |
+| `POTS_UI_READ_ONLY` | `0` | Set to `1` to block config updates, SSH host edits/tests, and bot/gateway restarts (`403 ERR_READ_ONLY`) |
+| `POTS_UI_LOCAL_HOMES` | unset (`$POTS_HOME` or `~/.pots`) | Override local `$POTS_HOME` paths (JSON array or path-delimiter separated list) |
+| `POTS_UI_USER_DATA_DIR` | Electron `userData` / `~/.pots-ui-server` / `/data/pots-ui` | Override configuration & pricing cache directory |
+| `POTS_UI_SSH_DIR` | unset (`~/.ssh`) | Mounted `.ssh` directory path (Docker default `/mnt/host-ssh`); enables read-only runtime sandbox |
+| `POTS_UI_SSH_CONFIG_PATH` | `<sshDir>/config` | Override OpenSSH config path |
+| `POTS_UI_SSH_STRICT_HOST_KEY_CHECKING` | `accept-new` | OpenSSH `StrictHostKeyChecking` policy (`accept-new` / `yes` / `no`) |
+| `POTS_UI_PROTECT_REAL_HOME` | `0` | Set to `1` to block `restartBot` and `restartHostGateway` against default `~/.pots` |
+| `POTS_UI_MODELS_DEV_URL` | `https://models.dev/api.json` | Override `Models.dev` v1 catalog endpoint URL |
+| `POTS_UI_MODELS_DEV_V2_URL` | built-in default | Override `Models.dev` v2 decision-classifier pricing endpoint URL |
+| `POTS_UI_DISABLE_REMOTE_PRICING` | `0` | Set to `1` to disable outbound `Models.dev` fetches and use local cache + built-in fallback rates only |
 
 ---
 
