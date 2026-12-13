@@ -36,6 +36,7 @@ import type {
   WindowActivityState,
 } from './types/pots';
 import { formatErrorMessage, getBotStatusMeta } from './utils/format';
+import { buildHostScanToast } from './utils/hostCollection';
 
 interface RefreshClusterOptions {
   readonly includeGlobalTokens?: boolean;
@@ -707,11 +708,8 @@ export function App() {
       setScanningHostIds((prev) => new Set(prev).add(scanKey));
       try {
         const result = await runClusterMutation(() => potsAdapter.scanLocalPots(hostId));
-        pushToast(
-          'success',
-          `${result.host.alias} 扫描完成`,
-          `${result.host.potsHome}/bots 共同步 ${result.scannedBots} 个 Bot`,
-        );
+        const toast = buildHostScanToast(result.host, result.scannedBots);
+        pushToast(toast.tone, toast.title, toast.description);
       } catch (err: unknown) {
         pushToast('error', '扫描主机失败', formatErrorMessage(err));
       } finally {

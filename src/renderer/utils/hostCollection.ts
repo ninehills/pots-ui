@@ -1,4 +1,4 @@
-import type { Host, HostCollectionError, HostCollectionStatus } from '../types/pots';
+import type { Host, HostCollectionError, HostCollectionStatus, ToastMessage } from '../types/pots';
 
 export interface HostCollectionPresentation {
   readonly status: HostCollectionStatus;
@@ -7,6 +7,35 @@ export interface HostCollectionPresentation {
   readonly error?: HostCollectionError;
   readonly summary: string;
   readonly tooltip: string;
+}
+
+export interface HostScanToastContent {
+  readonly tone: ToastMessage['tone'];
+  readonly title: string;
+  readonly description: string;
+}
+
+export function buildHostScanToast(host: Host, scannedBots: number): HostScanToastContent {
+  const errorSummary = host.collectionError?.summary.trim();
+  if (host.collectionStatus === 'error') {
+    return {
+      tone: 'error',
+      title: `扫描失败 · ${host.alias}`,
+      description: errorSummary || '连接或采集异常',
+    };
+  }
+  if (host.collectionStatus === 'degraded') {
+    return {
+      tone: 'info',
+      title: `同步异常 · ${host.alias}`,
+      description: `${errorSummary || '本次采集失败'}（已保留上次成功快照，共 ${scannedBots} 个 Bot）`,
+    };
+  }
+  return {
+    tone: 'success',
+    title: `${host.alias} 扫描完成`,
+    description: `${host.potsHome}/bots 共同步 ${scannedBots} 个 Bot`,
+  };
 }
 
 export function formatHostCollectionErrorTooltip(error: HostCollectionError): string {
