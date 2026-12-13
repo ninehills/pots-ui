@@ -264,8 +264,14 @@ describe('ssh-config-and-collector integration', () => {
     const remoteHost = snapshot.hosts.find((h) => h.alias === 'remote-box');
     const slowHost = snapshot.hosts.find((h) => h.alias === 'slow-box');
     expect(localHost?.reachability).toBe('online');
+    expect(localHost?.collectionStatus).toBe('ok');
+    expect(localHost?.collectionError).toBeUndefined();
     expect(remoteHost?.reachability).toBe('online');
-    expect(slowHost?.reachability).toBe('degraded');
+    expect(remoteHost?.collectionStatus).toBe('ok');
+    expect(remoteHost?.collectionError).toBeUndefined();
+    expect(slowHost?.reachability).toBe('offline');
+    expect(slowHost?.collectionStatus).toBe('error');
+    expect(slowHost?.collectionError?.code).toBe('ERR_SSH_TIMEOUT');
     if (!slowHost) {
       throw new Error('Expected slow-box host to exist');
     }

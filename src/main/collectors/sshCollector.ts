@@ -9,13 +9,14 @@ import {
   type PotsIpcErrorCode,
 } from '../../shared/ipcChannels.js';
 import type { ModelPriceEntry } from '../../shared/modelPricing.js';
-import { redactSensitivePayload } from '../../shared/redact.js';
+import { redactSensitivePayload, redactText } from '../../shared/redact.js';
 import type {
   Bot,
   BotDetailBundle,
   ConversationPageDetail,
   ConversationPageQuery,
   Host,
+  HostCollectionError,
   SshConnectionInput,
   SshTestResult,
   SshTestStep,
@@ -56,9 +57,13 @@ import type {
 const HOST_ALLOWLIST_PATTERN = /^[A-Za-z0-9._:-]+$/;
 const USER_ALLOWLIST_PATTERN = /^[A-Za-z0-9._-]+$/;
 const POTS_HOME_ALLOWLIST_PATTERN = /^(?:~\/|\/)[A-Za-z0-9._/-]*$/;
-const DEFAULT_SSH_TIMEOUT_MS = 8000;
+const DEFAULT_SSH_TIMEOUT_MS = 15_000;
 const DEFAULT_OPS_STOP_WAIT_MS = 12_000;
 const DEFAULT_OPS_START_WAIT_MS = 15_000;
+const MAX_ERROR_DETAIL_LENGTH = 200;
+const SSH_AUTH_STDERR_PATTERN =
+  /Permission denied|Host key verification failed|Connection refused|Could not resolve|No route to host/i;
+const HOME_DIR_PATH_PATTERN = /(?:\/Users\/|\/home\/)[^/\s:'"]+/g;
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DIST_ROOT_DIR = path.resolve(CURRENT_DIR, '../..');
@@ -74,13 +79,15 @@ const COMPILED_WORKER_FILES: readonly string[] = [
   'main/collectors/sshRemoteWorker.js',
 ];
 
-// Single-quote-free bootstrap so POSIX sh passes it verbatim to remote node -e without remote disk writes.
+// Single-quote-free bootstrap so POSIX sh passes it verbatim to remote node -e without remote disk writes or large env vars.
 const REMOTE_NODE_BOOTSTRAP_JS = [
   'const m=Number((process.versions.node||"0").split(".")[0]);',
   'if(!Number.isFinite(m)||m<24){process.stdout.write(JSON.stringify({ok:false,code:"ERR_SSH_REMOTE_NODE",error:"远端 Node 版本低于 24，不支持 node:sqlite"}));process.exit(0);}',
   'const fs=require("node:fs"),zlib=require("node:zlib"),mod=require("node:module"),path=require("node:path");',
   'const raw=fs.readFileSync(0,"utf8").replace(/\\s+/g,"");',
-  'const map=new Map(Object.entries(JSON.parse(zlib.gunzipSync(Buffer.from(raw,"base64")).toString("utf8"))));',
+  'const envelope=JSON.parse(zlib.gunzipSync(Buffer.from(raw,"base64")).toString("utf8"));',
+  'globalThis.__POTS_UI_REMOTE_REQUEST__=envelope.request;',
+  'const map=new Map(Object.entries(envelope.modules||{}));',
   'mod.registerHooks({',
   'resolve(s,c,n){if(s.startsWith("pots-mem://"))return{url:s,shortCircuit:true};if(c.parentURL&&c.parentURL.startsWith("pots-mem://")&&(s.startsWith("./")||s.startsWith("../"))){const p=path.posix.resolve(path.posix.dirname(c.parentURL.slice(11)),s);return{url:"pots-mem://"+p,shortCircuit:true};}return n(s,c);},',
   'load(u,c,n){if(u.startsWith("pots-mem://")){const src=map.get(u.slice(11));if(src===undefined)throw new Error("Missing virtual module: "+u);return{format:"module",source:src,shortCircuit:true};}return n(u,c);}',
@@ -103,7 +110,7 @@ export interface SshHostSnapshotResult {
   readonly wakeSourcesByBotId: ReadonlyMap<string, readonly RawWakeSourceFact[]>;
 }
 
-interface SshExecOutcome {
+export interface SshExecOutcome {
   readonly exitCode: number | null;
   readonly stdout: string;
   readonly stderr: string;
@@ -111,14 +118,14 @@ interface SshExecOutcome {
   readonly latencyMs: number;
 }
 
-interface ParsedRemoteEnvelope {
+export interface ParsedRemoteEnvelope {
   readonly ok: boolean;
   readonly code?: PotsIpcErrorCode;
   readonly error?: string;
   readonly result?: Record<string, unknown>;
 }
 
-let cachedBundleBase64Promise: Promise<string> | undefined;
+let cachedVirtualModulesPromise: Promise<Readonly<Record<string, string>>> | undefined;
 const activeRemoteRestartFoldersByHost = new Map<string, Set<string>>();
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -141,12 +148,15 @@ function toSshConnectionInput(record: PersistedSshHostRecord): SshConnectionInpu
   };
 }
 
-function encodeVirtualModules(moduleMap: Readonly<Record<string, string>>): string {
-  const gzipped = zlib.gzipSync(Buffer.from(JSON.stringify(moduleMap), 'utf8'));
+function encodeCombinedRemotePayload(
+  modules: Readonly<Record<string, string>>,
+  request: RemoteWorkerRequest,
+): string {
+  const gzipped = zlib.gzipSync(Buffer.from(JSON.stringify({ modules, request }), 'utf8'));
   return gzipped.toString('base64').replace(/.{1,76}/g, '$&\n').trimEnd();
 }
 
-async function buildRemoteBundleBase64(): Promise<string> {
+async function buildRemoteVirtualModules(): Promise<Readonly<Record<string, string>>> {
   const compiledEntry = path.join(CURRENT_DIR, 'sshRemoteWorker.js');
   if (fs.existsSync(compiledEntry)) {
     const moduleMap: Record<string, string> = {};
@@ -154,7 +164,7 @@ async function buildRemoteBundleBase64(): Promise<string> {
       const fullPath = path.join(DIST_ROOT_DIR, relPath);
       moduleMap[`/${relPath}`] = fs.readFileSync(fullPath, 'utf8');
     }
-    return encodeVirtualModules(moduleMap);
+    return moduleMap;
   }
 
   const sourceEntry = path.join(CURRENT_DIR, 'sshRemoteWorker.ts');
@@ -173,19 +183,19 @@ async function buildRemoteBundleBase64(): Promise<string> {
   if (!outputFile) {
     throw createIpcError('ERR_SSH_REMOTE_NODE', '无法构建远端同构采集脚本');
   }
-  return encodeVirtualModules({
+  return {
     '/main/collectors/sshRemoteWorker.js': outputFile.text,
-  });
+  };
 }
 
-async function getRemoteBundleBase64(): Promise<string> {
-  if (!cachedBundleBase64Promise) {
-    cachedBundleBase64Promise = buildRemoteBundleBase64().catch((error: unknown) => {
-      cachedBundleBase64Promise = undefined;
+async function getRemoteVirtualModules(): Promise<Readonly<Record<string, string>>> {
+  if (!cachedVirtualModulesPromise) {
+    cachedVirtualModulesPromise = buildRemoteVirtualModules().catch((error: unknown) => {
+      cachedVirtualModulesPromise = undefined;
       throw error;
     });
   }
-  return cachedBundleBase64Promise;
+  return cachedVirtualModulesPromise;
 }
 
 export function validateSshConnectionInput(input: SshConnectionInput): void {
@@ -234,6 +244,10 @@ export function buildSshArgs(input: SshConnectionInput, homeDir: string): string
     'ServerAliveInterval=5',
     '-o',
     'ServerAliveCountMax=2',
+    '-o',
+    'ControlMaster=no',
+    '-o',
+    'ControlPath=none',
     '-p',
     String(input.port),
     ...(input.authMethod === 'identity-file' && input.identityFile
@@ -246,34 +260,65 @@ export function buildSshArgs(input: SshConnectionInput, homeDir: string): string
   ];
 }
 
-async function buildRemoteBootstrapScript(requestPayload: RemoteWorkerRequest): Promise<string> {
-  const payloadBase64 = Buffer.from(JSON.stringify(requestPayload), 'utf8').toString('base64');
-  const bundleBase64 = await getRemoteBundleBase64();
+export async function buildRemoteBootstrapScript(
+  requestPayload: RemoteWorkerRequest,
+): Promise<string> {
+  const modules = await getRemoteVirtualModules();
+  const payloadGzipBase64 = encodeCombinedRemotePayload(modules, requestPayload);
   const shellPotsHomeExpr = requestPayload.potsHome.startsWith('~/')
     ? `"$HOME/${requestPayload.potsHome.slice(2)}"`
     : `'${requestPayload.potsHome}'`;
 
   return [
     'set -eu',
-    `export POTS_UI_REMOTE_PAYLOAD_B64='${payloadBase64}'`,
     'NODE_BIN=""',
+    'BEST_MAJOR=0',
+    'BEST_VER=""',
+    'check_node_cand() {',
+    '  cand="$1"',
+    '  if [ -z "$cand" ] || [ ! -x "$cand" ]; then return 1; fi',
+    '  ver=$("$cand" -p "process.versions.node" 2>/dev/null || true)',
+    '  major=$(printf "%s" "$ver" | cut -d. -f1)',
+    '  case "$major" in ""|*[!0-9]*) return 1 ;; esac',
+    '  if [ "$major" -gt "$BEST_MAJOR" ]; then BEST_MAJOR="$major"; BEST_VER="$ver"; fi',
+    '  if [ "$major" -ge 24 ]; then NODE_BIN="$cand"; return 0; fi',
+    '  return 1',
+    '}',
     `POTS_HOME_EXPANDED=${shellPotsHomeExpr}`,
     'if [ -f "$POTS_HOME_EXPANDED/bin/pots" ]; then',
     '  CAND=$(sed -n \'s/^exec "\\([^"]*\\)".*/\\1/p\' "$POTS_HOME_EXPANDED/bin/pots" | head -n 1)',
-    '  if [ -n "$CAND" ] && [ -x "$CAND" ]; then NODE_BIN="$CAND"; fi',
+    '  check_node_cand "$CAND" || true',
     'fi',
     'if [ -z "$NODE_BIN" ]; then',
-    '  for c in /opt/homebrew/bin/node /usr/local/bin/node "$HOME"/.nvm/versions/node/*/bin/node "$HOME/.fnm/aliases/default/bin/node" "$HOME/.volta/bin/node"; do',
-    '    if [ -x "$c" ]; then NODE_BIN="$c"; break; fi',
+    '  PATH_NODE=$(command -v node 2>/dev/null || true)',
+    '  check_node_cand "$PATH_NODE" || true',
+    'fi',
+    'if [ -z "$NODE_BIN" ]; then',
+    '  for c in /opt/homebrew/bin/node /usr/local/bin/node; do',
+    '    if check_node_cand "$c"; then break; fi',
     '  done',
     'fi',
-    'if [ -z "$NODE_BIN" ]; then NODE_BIN=$(command -v node || true); fi',
+    'if [ -z "$NODE_BIN" ] && [ -d "$HOME/.nvm/versions/node" ]; then',
+    '  NVM_VERS=$(ls -1 "$HOME/.nvm/versions/node" 2>/dev/null | sed \'s/^v//\' | sort -t. -k1,1nr -k2,2nr -k3,3nr || true)',
+    '  for v in $NVM_VERS; do',
+    '    if check_node_cand "$HOME/.nvm/versions/node/v$v/bin/node" || check_node_cand "$HOME/.nvm/versions/node/$v/bin/node"; then break; fi',
+    '  done',
+    'fi',
+    'if [ -z "$NODE_BIN" ]; then',
+    '  for c in "$HOME/.fnm/aliases/default/bin/node" "$HOME/.volta/bin/node" "$HOME/.local/bin/node"; do',
+    '    if check_node_cand "$c"; then break; fi',
+    '  done',
+    'fi',
     'if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then',
-    '  printf \'{"ok":false,"code":"ERR_SSH_REMOTE_NODE","error":"远端未找到 Node.js 可执行文件"}\'',
+    '  if [ "$BEST_MAJOR" -gt 0 ]; then',
+    '    printf \'{"ok":false,"code":"ERR_SSH_REMOTE_NODE","error":"远端 Node 版本低于 24（最高检测到 v%s），不支持 node:sqlite"}\' "$BEST_VER"',
+    '  else',
+    '    printf \'{"ok":false,"code":"ERR_SSH_REMOTE_NODE","error":"远端未找到 Node.js 可执行文件"}\'',
+    '  fi',
     '  exit 0',
     'fi',
     `"$NODE_BIN" -e '${REMOTE_NODE_BOOTSTRAP_JS}' <<'__POTS_UI_BUNDLE_EOF__'`,
-    bundleBase64,
+    payloadGzipBase64,
     '__POTS_UI_BUNDLE_EOF__',
     '',
   ].join('\n');
@@ -361,6 +406,96 @@ function parseRemoteJsonEnvelope(stdout: string): ParsedRemoteEnvelope | undefin
   }
 }
 
+function formatRedactedErrorDetail(raw: string | undefined): string | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const normalized = redactText(raw)
+    .replace(HOME_DIR_PATH_PATTERN, '~')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (normalized.length === 0) {
+    return undefined;
+  }
+  if (normalized.length <= MAX_ERROR_DETAIL_LENGTH) {
+    return normalized;
+  }
+  return `${normalized.slice(0, MAX_ERROR_DETAIL_LENGTH - 3)}...`;
+}
+
+function summarizeErrorCode(code: PotsIpcErrorCode): string {
+  switch (code) {
+    case 'ERR_SSH_TIMEOUT':
+      return 'SSH 采集超时';
+    case 'ERR_SSH_AUTH':
+      return 'SSH 认证或连接失败';
+    case 'ERR_SSH_REMOTE_NODE':
+      return '远端 Node 版本不满足要求';
+    case 'ERR_POTS_HOME_MISSING':
+      return '远端 POTS_HOME 目录不存在';
+    case 'ERR_SSH_EXEC':
+      return '远端采集脚本执行失败';
+    default:
+      return '远端采集失败';
+  }
+}
+
+export function classifySshFailure(params: {
+  readonly outcome: SshExecOutcome;
+  readonly envelope?: ParsedRemoteEnvelope;
+  readonly timeoutMs: number;
+  readonly now: number;
+}): HostCollectionError {
+  const { outcome, envelope, timeoutMs, now } = params;
+
+  if (outcome.timedOut) {
+    const detail = formatRedactedErrorDetail(`SSH 采集超时（>${timeoutMs} ms）`);
+    return {
+      code: 'ERR_SSH_TIMEOUT',
+      summary: summarizeErrorCode('ERR_SSH_TIMEOUT'),
+      ...(detail ? { detail } : {}),
+      at: now,
+    };
+  }
+
+  if (envelope && !envelope.ok) {
+    const code: PotsIpcErrorCode = envelope.code ?? 'ERR_SSH_EXEC';
+    const detail = formatRedactedErrorDetail(envelope.error ?? outcome.stderr);
+    return {
+      code,
+      summary: summarizeErrorCode(code),
+      ...(detail ? { detail } : {}),
+      at: now,
+    };
+  }
+
+  if (outcome.exitCode === 255 || SSH_AUTH_STDERR_PATTERN.test(outcome.stderr)) {
+    const detail = formatRedactedErrorDetail(
+      outcome.stderr || `SSH 退出码 ${String(outcome.exitCode)}`,
+    );
+    return {
+      code: 'ERR_SSH_AUTH',
+      summary: summarizeErrorCode('ERR_SSH_AUTH'),
+      ...(detail ? { detail } : {}),
+      at: now,
+    };
+  }
+
+  const fallbackDetail =
+    outcome.stderr.trim().length > 0
+      ? outcome.stderr
+      : outcome.stdout.trim().length > 0
+        ? '远端返回非合法 JSON 输出'
+        : `远端命令退出码 ${String(outcome.exitCode)}`;
+  const detail = formatRedactedErrorDetail(fallbackDetail);
+  return {
+    code: 'ERR_SSH_EXEC',
+    summary: summarizeErrorCode('ERR_SSH_EXEC'),
+    ...(detail ? { detail } : {}),
+    at: now,
+  };
+}
+
 async function invokeRemoteWorker<T>(params: {
   readonly input: SshConnectionInput;
   readonly request: RemoteWorkerRequest;
@@ -384,14 +519,20 @@ async function invokeRemoteWorker<T>(params: {
 
   const envelope = parseRemoteJsonEnvelope(outcome.stdout);
   if (!envelope) {
-    const errText = outcome.stderr.trim() || `SSH 退出码 ${String(outcome.exitCode)}`;
-    const code: PotsIpcErrorCode = outcome.exitCode !== 0 ? 'ERR_SSH_AUTH' : 'ERR_SSH_REMOTE_NODE';
-    throw createIpcError(code, `远端执行 ${params.actionLabel} 失败: ${errText}`);
+    const classified = classifySshFailure({
+      outcome,
+      timeoutMs: params.context.timeoutMs,
+      now: Date.now(),
+    });
+    const detail = classified.detail ?? `SSH 退出码 ${String(outcome.exitCode)}`;
+    throw createIpcError(classified.code, `远端执行 ${params.actionLabel} 失败: ${detail}`);
   }
 
   if (!envelope.ok || !envelope.result) {
     const code = envelope.code ?? params.fallbackErrorCode;
-    const errText = envelope.error ?? (outcome.stderr.trim() || `远端 ${params.actionLabel} 失败`);
+    const errText =
+      formatRedactedErrorDetail(envelope.error ?? outcome.stderr) ??
+      `远端 ${params.actionLabel} 失败`;
     throw createIpcError(code, errText);
   }
 
@@ -408,6 +549,9 @@ function buildSshHostFromRemote(params: {
   readonly now: number;
 }): Host {
   const gw = params.remoteHost.gateway;
+  const isRemoteError = params.remoteHost.collectionStatus === 'error';
+  const collectionError = isRemoteError ? params.remoteHost.collectionError : undefined;
+
   return {
     id: params.record.id,
     alias: params.record.alias,
@@ -424,7 +568,9 @@ function buildSshHostFromRemote(params: {
       latencyMs: params.latencyMs,
     },
     potsHome: params.record.potsHome,
-    reachability: gw.running ? 'online' : 'degraded',
+    reachability: isRemoteError ? 'offline' : gw.running ? 'online' : 'degraded',
+    collectionStatus: isRemoteError ? 'error' : 'ok',
+    ...(collectionError ? { collectionError } : {}),
     gateway: {
       running: gw.running,
       ...(gw.pid !== undefined ? { pid: gw.pid } : {}),
@@ -621,18 +767,32 @@ export async function collectSshHostSnapshot(params: {
     context: params.context,
   });
 
-  const envelope =
-    !outcome.timedOut && outcome.exitCode === 0
-      ? parseRemoteJsonEnvelope(outcome.stdout)
-      : undefined;
+  const envelope = !outcome.timedOut ? parseRemoteJsonEnvelope(outcome.stdout) : undefined;
 
-  if (!envelope || !envelope.ok || !envelope.result) {
-    if (params.cachedSnapshot) {
+  if (outcome.timedOut || !envelope || !envelope.ok || !envelope.result) {
+    const collectionError = classifySshFailure({
+      outcome,
+      envelope,
+      timeoutMs: params.context.timeoutMs,
+      now: params.now,
+    });
+
+    if (params.cachedSnapshot && params.cachedSnapshot.host.collectionStatus !== 'error') {
       return {
         ...params.cachedSnapshot,
         host: {
           ...params.cachedSnapshot.host,
-          reachability: outcome.timedOut ? 'degraded' : 'offline',
+          reachability: 'degraded',
+          collectionStatus: 'degraded',
+          collectionError,
+          ...(params.cachedSnapshot.host.sshConfig
+            ? {
+                sshConfig: {
+                  ...params.cachedSnapshot.host.sshConfig,
+                  latencyMs: outcome.latencyMs,
+                },
+              }
+            : {}),
           gateway: {
             ...params.cachedSnapshot.host.gateway,
             lastScanAt: params.now,
@@ -645,7 +805,7 @@ export async function collectSshHostSnapshot(params: {
       id: params.record.id,
       alias: params.record.alias,
       hostname: params.record.host,
-      osDescription: outcome.timedOut ? 'SSH 采集超时' : 'SSH 主机不可达',
+      osDescription: collectionError.summary,
       connectionMode: 'ssh',
       sshConfig: {
         host: params.record.host,
@@ -657,7 +817,9 @@ export async function collectSshHostSnapshot(params: {
         latencyMs: outcome.latencyMs,
       },
       potsHome: params.record.potsHome,
-      reachability: outcome.timedOut ? 'degraded' : 'offline',
+      reachability: 'offline',
+      collectionStatus: 'error',
+      collectionError,
       gateway: {
         running: false,
         version: 'unknown',

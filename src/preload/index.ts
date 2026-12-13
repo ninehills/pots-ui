@@ -8,6 +8,7 @@ import type {
   SshConnectionInput,
   SubagentTreeFilter,
   TracePageQuery,
+  WindowActivitySnapshot,
 } from '../shared/types/pots.js';
 
 const potsApi: PotsHostAdapter = {
@@ -48,6 +49,16 @@ const potsApi: PotsHostAdapter = {
     ipcRenderer.on(POTS_IPC_CHANNELS.EVENT_CLUSTER_UPDATED, wrapped);
     return () => {
       ipcRenderer.removeListener(POTS_IPC_CHANNELS.EVENT_CLUSTER_UPDATED, wrapped);
+    };
+  },
+  getWindowActivity: () => ipcRenderer.invoke(POTS_IPC_CHANNELS.WINDOW_GET_ACTIVITY),
+  onWindowActivityChanged: (listener: (snapshot: WindowActivitySnapshot) => void) => {
+    const wrapped = (_ipcEvent: IpcRendererEvent, payload: WindowActivitySnapshot): void => {
+      listener(payload);
+    };
+    ipcRenderer.on(POTS_IPC_CHANNELS.EVENT_WINDOW_ACTIVITY, wrapped);
+    return () => {
+      ipcRenderer.removeListener(POTS_IPC_CHANNELS.EVENT_WINDOW_ACTIVITY, wrapped);
     };
   },
 };

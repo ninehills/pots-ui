@@ -1139,14 +1139,31 @@ export async function collectLocalHostSnapshot(params: {
         ? 'degraded'
         : 'online';
 
+  const displayPotsHome = formatCollectorDisplayPath(
+    params.potsHome,
+    effectiveDisplayHomeDir,
+    params.homeDir,
+  );
+
   const host: Host = {
     id: params.hostId,
     alias,
     hostname,
     osDescription,
     connectionMode: 'local',
-    potsHome: formatCollectorDisplayPath(params.potsHome, effectiveDisplayHomeDir, params.homeDir),
+    potsHome: displayPotsHome,
     reachability,
+    collectionStatus: exists ? 'ok' : 'error',
+    ...(exists
+      ? {}
+      : {
+          collectionError: {
+            code: 'ERR_POTS_HOME_MISSING',
+            summary: '未找到 POTS_HOME 目录',
+            detail: `目录不存在: ${displayPotsHome}`,
+            at: params.now,
+          },
+        }),
     gateway: {
       running: gw.running,
       ...(gw.pid !== undefined ? { pid: gw.pid } : {}),

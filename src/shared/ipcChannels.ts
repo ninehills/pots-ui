@@ -19,7 +19,9 @@ export const POTS_IPC_CHANNELS = {
   SSH_REMOVE_HOST: 'pots:ssh:remove-host',
   OPS_RESTART_BOT: 'pots:ops:restart-bot',
   OPS_RESTART_GATEWAY: 'pots:ops:restart-gateway',
+  WINDOW_GET_ACTIVITY: 'pots:window:get-activity',
   EVENT_CLUSTER_UPDATED: 'pots:event:cluster-updated',
+  EVENT_WINDOW_ACTIVITY: 'pots:event:window-activity',
 } as const;
 
 export type PotsIpcChannel = (typeof POTS_IPC_CHANNELS)[keyof typeof POTS_IPC_CHANNELS];
@@ -33,6 +35,8 @@ export type PotsIpcErrorCode =
   | 'ERR_SSH_AUTH'
   | 'ERR_SSH_TIMEOUT'
   | 'ERR_SSH_REMOTE_NODE'
+  | 'ERR_SSH_EXEC'
+  | 'ERR_POTS_HOME_MISSING'
   | 'ERR_GATEWAY_NOT_RUNNING'
   | 'ERR_OPS_TIMEOUT'
   | 'ERR_PROTECTED_PRODUCTION_HOME';
@@ -46,6 +50,8 @@ const IPC_ERROR_CODE_SET: ReadonlySet<string> = new Set<PotsIpcErrorCode>([
   'ERR_SSH_AUTH',
   'ERR_SSH_TIMEOUT',
   'ERR_SSH_REMOTE_NODE',
+  'ERR_SSH_EXEC',
+  'ERR_POTS_HOME_MISSING',
   'ERR_GATEWAY_NOT_RUNNING',
   'ERR_OPS_TIMEOUT',
   'ERR_PROTECTED_PRODUCTION_HOME',

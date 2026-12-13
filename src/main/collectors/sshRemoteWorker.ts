@@ -210,6 +210,12 @@ function writeStdoutJson(payload: unknown): Promise<void> {
 }
 
 function readRequestPayload(): RemoteWorkerRequest {
+  const globalContainer = globalThis as { __POTS_UI_REMOTE_REQUEST__?: unknown };
+  const inMemory = globalContainer.__POTS_UI_REMOTE_REQUEST__;
+  if (typeof inMemory === 'object' && inMemory !== null && !Array.isArray(inMemory)) {
+    return inMemory as RemoteWorkerRequest;
+  }
+
   const b64 = process.env.POTS_UI_REMOTE_PAYLOAD_B64;
   const raw = b64
     ? Buffer.from(b64, 'base64').toString('utf8')

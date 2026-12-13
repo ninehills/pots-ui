@@ -65,6 +65,7 @@ function expandIncludePattern(
   rawPattern: string,
   baseSshDir: string,
   homeDir: string,
+  watchedPaths?: Set<string>,
 ): string[] {
   const resolved = rawPattern.startsWith('~/') || rawPattern === '~'
     ? expandLocalHome(rawPattern, homeDir)
@@ -73,11 +74,13 @@ function expandIncludePattern(
       : path.resolve(baseSshDir, rawPattern);
 
   if (!resolved.includes('*') && !resolved.includes('?')) {
+    watchedPaths?.add(resolved);
     return fs.existsSync(resolved) ? [resolved] : [];
   }
 
   const dir = path.dirname(resolved);
   const filePattern = path.basename(resolved);
+  watchedPaths?.add(dir);
   if (!fs.existsSync(dir)) {
     return [];
   }
@@ -100,12 +103,15 @@ function parseSshConfigFileRecursive(params: {
   readonly homeDir: string;
   readonly depth: number;
   readonly visited: Set<string>;
+  readonly watchedPaths: Set<string>;
   readonly outBlocks: ParsedSshBlock[];
 }): void {
+  params.watchedPaths.add(params.filePath);
   if (params.depth > MAX_INCLUDE_DEPTH || !fs.existsSync(params.filePath)) {
     return;
   }
   const realFile = safeRealpath(params.filePath);
+  params.watchedPaths.add(realFile);
   if (params.visited.has(realFile)) {
     return;
   }
@@ -149,7 +155,12 @@ function parseSshConfigFileRecursive(params: {
       flushCurrent();
       const patterns = splitSshArguments(rawValue);
       for (const pattern of patterns) {
-        const includedFiles = expandIncludePattern(pattern, params.baseSshDir, params.homeDir);
+        const includedFiles = expandIncludePattern(
+          pattern,
+          params.baseSshDir,
+          params.homeDir,
+          params.watchedPaths,
+        );
         for (const included of includedFiles) {
           parseSshConfigFileRecursive({
             filePath: included,
@@ -157,6 +168,7 @@ function parseSshConfigFileRecursive(params: {
             homeDir: params.homeDir,
             depth: params.depth + 1,
             visited: params.visited,
+            watchedPaths: params.watchedPaths,
             outBlocks: params.outBlocks,
           });
         }
@@ -208,14 +220,20 @@ function parseSshConfigFileRecursive(params: {
   flushCurrent();
 }
 
-export function parseSshConfigCandidates(params: {
+export interface ParsedSshConfigCandidatesResult {
+  readonly candidates: SshCandidateHost[];
+  readonly watchedPaths: readonly string[];
+}
+
+export function parseSshConfigCandidatesWithFiles(params: {
   readonly sshConfigPath: string;
   readonly homeDir: string;
   readonly defaultUser: string;
   readonly existingAliases: ReadonlySet<string>;
-}): SshCandidateHost[] {
+}): ParsedSshConfigCandidatesResult {
+  const watchedPaths = new Set<string>([params.sshConfigPath]);
   if (!fs.existsSync(params.sshConfigPath)) {
-    return [];
+    return { candidates: [], watchedPaths: [...watchedPaths] };
   }
   const baseSshDir = path.dirname(params.sshConfigPath);
   const blocks: ParsedSshBlock[] = [];
@@ -225,6 +243,7 @@ export function parseSshConfigCandidates(params: {
     homeDir: params.homeDir,
     depth: 0,
     visited: new Set<string>(),
+    watchedPaths,
     outBlocks: blocks,
   });
 
@@ -290,7 +309,19 @@ export function parseSshConfigCandidates(params: {
     });
   }
 
-  return candidates;
+  return {
+    candidates,
+    watchedPaths: [...watchedPaths].sort((a, b) => a.localeCompare(b)),
+  };
+}
+
+export function parseSshConfigCandidates(params: {
+  readonly sshConfigPath: string;
+  readonly homeDir: string;
+  readonly defaultUser: string;
+  readonly existingAliases: ReadonlySet<string>;
+}): SshCandidateHost[] {
+  return parseSshConfigCandidatesWithFiles(params).candidates;
 }
 
 export class SshHostStore {

@@ -1,7 +1,9 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { createIpcError, POTS_IPC_CHANNELS } from '../shared/ipcChannels.js';
+import type { ModelPriceEntry } from '../shared/modelPricing.js';
 import type {
   AppRuntimeConfig,
   AppRuntimeConfigPatch,
@@ -62,7 +64,7 @@ import {
   type SshHostSnapshotResult,
 } from './collectors/sshCollector.js';
 import {
-  parseSshConfigCandidates,
+  parseSshConfigCandidatesWithFiles,
   SshHostStore,
   type PersistedSshHostRecord,
 } from './collectors/sshConfigParser.js';
@@ -100,6 +102,36 @@ interface CachedClusterState {
   readonly localBotById: ReadonlyMap<string, LocalBotDescriptor>;
   readonly remoteBotById: ReadonlyMap<string, RemoteBotRef>;
   readonly updatedAt: number;
+}
+
+interface LocalBotTokensCacheEntry {
+  readonly sqliteMtimeMs: number;
+  readonly walMtimeMs: number;
+  readonly shmMtimeMs: number;
+  readonly hourBucket: number;
+  readonly pricingCatalogRef: Readonly<Record<string, ModelPriceEntry>> | undefined;
+  readonly metric: TokenUsageMetric;
+}
+
+interface SshCandidatesCacheEntry {
+  readonly sshConfigPath: string;
+  readonly defaultUser: string;
+  readonly existingAliasesDigest: string;
+  readonly watchedPaths: readonly string[];
+  readonly mtimesDigest: string;
+  readonly candidates: readonly SshCandidateHost[];
+}
+
+function readFileMtimeMs(filePath: string): number {
+  try {
+    return fs.statSync(filePath).mtimeMs;
+  } catch {
+    return -1;
+  }
+}
+
+function computePathsMtimeDigest(paths: readonly string[]): string {
+  return paths.map((filePath) => `${filePath}:${readFileMtimeMs(filePath)}`).join('|');
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -260,7 +292,14 @@ export class PotsBackendService implements PotsHostAdapter {
   private readonly onClusterEvent?: (event: ClusterUpdatedEvent) => void;
 
   private readonly sshSnapshotCache = new Map<string, SshHostSnapshotResult>();
+  private readonly inflightSshSnapshots = new Map<string, Promise<SshHostSnapshotResult>>();
+  private readonly localBotTokensCache = new Map<string, LocalBotTokensCacheEntry>();
+  private sshCandidatesCache: SshCandidatesCacheEntry | undefined;
   private cachedCluster: CachedClusterState | undefined;
+  private clusterConfigGeneration = 0;
+  private inflightClusterRefresh:
+    | { readonly generation: number; readonly promise: Promise<CachedClusterState> }
+    | undefined;
 
   constructor(options: PotsBackendServiceOptions) {
     this.env = options.env;
@@ -302,6 +341,43 @@ export class PotsBackendService implements PotsHostAdapter {
     this.onClusterEvent?.({ updatedAt: Date.now(), reason });
   }
 
+  private invalidateClusterCache(): void {
+    this.clusterConfigGeneration += 1;
+    this.cachedCluster = undefined;
+  }
+
+  private collectSshHostSnapshotDeduplicated(
+    record: PersistedSshHostRecord,
+    now: number,
+  ): Promise<SshHostSnapshotResult> {
+    const existing = this.inflightSshSnapshots.get(record.id);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = collectSshHostSnapshot({
+      record,
+      context: this.sshContext(),
+      allocateBotId: (_h, f) => f,
+      cachedSnapshot: this.sshSnapshotCache.get(record.id),
+      now,
+    })
+      .then((result) => {
+        if (result.host.collectionStatus === 'ok') {
+          this.sshSnapshotCache.set(record.id, result);
+        }
+        return result;
+      })
+      .finally(() => {
+        if (this.inflightSshSnapshots.get(record.id) === promise) {
+          this.inflightSshSnapshots.delete(record.id);
+        }
+      });
+
+    this.inflightSshSnapshots.set(record.id, promise);
+    return promise;
+  }
+
   private async ensureClusterState(): Promise<CachedClusterState> {
     if (this.cachedCluster) {
       return this.cachedCluster;
@@ -309,7 +385,28 @@ export class PotsBackendService implements PotsHostAdapter {
     return this.refreshClusterState();
   }
 
-  async refreshClusterState(): Promise<CachedClusterState> {
+  async refreshClusterState(options?: { readonly force?: boolean }): Promise<CachedClusterState> {
+    const currentGeneration = this.clusterConfigGeneration;
+    if (
+      !options?.force &&
+      this.inflightClusterRefresh &&
+      this.inflightClusterRefresh.generation === currentGeneration
+    ) {
+      return this.inflightClusterRefresh.promise;
+    }
+
+    const runGeneration = currentGeneration;
+    const promise = this.executeClusterRefresh(runGeneration).finally(() => {
+      if (this.inflightClusterRefresh?.promise === promise) {
+        this.inflightClusterRefresh = undefined;
+      }
+    });
+
+    this.inflightClusterRefresh = { generation: runGeneration, promise };
+    return promise;
+  }
+
+  private async executeClusterRefresh(runGeneration: number): Promise<CachedClusterState> {
     const now = Date.now();
     const localHomes = this.runtimeStore.resolveLocalHomes();
     const sshRecords = this.sshStore.list();
@@ -344,14 +441,7 @@ export class PotsBackendService implements PotsHostAdapter {
 
     const sshResultsPromise = Promise.all(
       sshRecords.map(async (record) => {
-        const result = await collectSshHostSnapshot({
-          record,
-          context: this.sshContext(),
-          allocateBotId: (_h, f) => f,
-          cachedSnapshot: this.sshSnapshotCache.get(record.id),
-          now,
-        });
-        this.sshSnapshotCache.set(record.id, result);
+        const result = await this.collectSshHostSnapshotDeduplicated(record, now);
         return { record, result };
       }),
     );
@@ -424,7 +514,9 @@ export class PotsBackendService implements PotsHostAdapter {
       remoteBotById,
       updatedAt: now,
     };
-    this.cachedCluster = state;
+    if (runGeneration === this.clusterConfigGeneration) {
+      this.cachedCluster = state;
+    }
     return state;
   }
 
@@ -450,7 +542,7 @@ export class PotsBackendService implements PotsHostAdapter {
         }),
       ),
     );
-    this.cachedCluster = undefined;
+    this.invalidateClusterCache();
     this.emitClusterEvent('config');
     return updated;
   }
@@ -680,15 +772,49 @@ export class PotsBackendService implements PotsHostAdapter {
   async getGlobalTokensMetric(): Promise<TokenUsageMetric> {
     const state = await this.ensureClusterState();
     const now = Date.now();
+    const hourBucket = Math.floor(now / 3_600_000);
     const pricingCatalog = this.pricingService.getDynamicCatalogSnapshot();
     const metrics: TokenUsageMetric[] = [];
     const byBot: Record<string, TokenUsageMetric> = {};
+
+    for (const cachedBotId of this.localBotTokensCache.keys()) {
+      if (!state.localBotById.has(cachedBotId)) {
+        this.localBotTokensCache.delete(cachedBotId);
+      }
+    }
+
     for (const desc of state.localBotById.values()) {
-      const botMetric = collectLocalBotTokensMetric({
-        descriptor: desc,
-        pricingCatalog,
-        now,
-      });
+      const sqliteMtimeMs = readFileMtimeMs(desc.dbPath);
+      const walMtimeMs = readFileMtimeMs(`${desc.dbPath}-wal`);
+      const shmMtimeMs = readFileMtimeMs(`${desc.dbPath}-shm`);
+      const cached = this.localBotTokensCache.get(desc.botId);
+
+      let botMetric: TokenUsageMetric;
+      if (
+        cached &&
+        cached.sqliteMtimeMs === sqliteMtimeMs &&
+        cached.walMtimeMs === walMtimeMs &&
+        cached.shmMtimeMs === shmMtimeMs &&
+        cached.hourBucket === hourBucket &&
+        cached.pricingCatalogRef === pricingCatalog
+      ) {
+        botMetric = cached.metric;
+      } else {
+        botMetric = collectLocalBotTokensMetric({
+          descriptor: desc,
+          pricingCatalog,
+          now,
+        });
+        // Re-stat after opening WAL DB so first-time -shm creation does not cause an immediate miss on next poll.
+        this.localBotTokensCache.set(desc.botId, {
+          sqliteMtimeMs: readFileMtimeMs(desc.dbPath),
+          walMtimeMs: readFileMtimeMs(`${desc.dbPath}-wal`),
+          shmMtimeMs: readFileMtimeMs(`${desc.dbPath}-shm`),
+          hourBucket,
+          pricingCatalogRef: pricingCatalog,
+          metric: botMetric,
+        });
+      }
       metrics.push(botMetric);
       byBot[desc.botId] = botMetric;
     }
@@ -725,25 +851,50 @@ export class PotsBackendService implements PotsHostAdapter {
   async getSshCandidates(): Promise<readonly SshCandidateHost[]> {
     const sshConfigPath =
       this.env.POTS_UI_SSH_CONFIG_PATH ?? path.join(this.homeDir, '.ssh', 'config');
-    const existingAliases = new Set(this.sshStore.list().map((item) => item.alias));
+    const existingAliasesList = this.sshStore
+      .list()
+      .map((item) => item.alias)
+      .sort((a, b) => a.localeCompare(b));
+    const existingAliasesDigest = existingAliasesList.join('\0');
     let defaultUser = 'root';
     try {
       defaultUser = os.userInfo().username || 'root';
     } catch {
       defaultUser = this.env.USER || 'root';
     }
-    return parseSshConfigCandidates({
+
+    const cached = this.sshCandidatesCache;
+    if (
+      cached &&
+      cached.sshConfigPath === sshConfigPath &&
+      cached.defaultUser === defaultUser &&
+      cached.existingAliasesDigest === existingAliasesDigest &&
+      computePathsMtimeDigest(cached.watchedPaths) === cached.mtimesDigest
+    ) {
+      return cached.candidates;
+    }
+
+    const parsed = parseSshConfigCandidatesWithFiles({
       sshConfigPath,
       homeDir: this.homeDir,
       defaultUser,
-      existingAliases,
+      existingAliases: new Set(existingAliasesList),
     });
+    this.sshCandidatesCache = {
+      sshConfigPath,
+      defaultUser,
+      existingAliasesDigest,
+      watchedPaths: parsed.watchedPaths,
+      mtimesDigest: computePathsMtimeDigest(parsed.watchedPaths),
+      candidates: parsed.candidates,
+    };
+    return parsed.candidates;
   }
 
   async scanLocalPots(
     hostId?: string,
   ): Promise<{ readonly host: Host; readonly scannedBots: number }> {
-    const state = await this.refreshClusterState();
+    const state = await this.refreshClusterState({ force: true });
     const targetId = hostId ?? 'local';
     const host = state.snapshot.hosts.find((item) => item.id === targetId);
     if (!host) {
@@ -769,7 +920,8 @@ export class PotsBackendService implements PotsHostAdapter {
   }> {
     validateSshConnectionInput(input);
     const record = this.sshStore.upsert(input);
-    const state = await this.refreshClusterState();
+    this.invalidateClusterCache();
+    const state = await this.refreshClusterState({ force: true });
     const host = state.snapshot.hosts.find((item) => item.id === record.id);
     if (!host) {
       throw createIpcError('ERR_NOT_FOUND', `未能加载新增 SSH 主机: ${record.alias}`);
@@ -789,7 +941,8 @@ export class PotsBackendService implements PotsHostAdapter {
       throw createIpcError('ERR_NOT_FOUND', `未找到 SSH 主机: ${hostId}`);
     }
     this.sshSnapshotCache.delete(hostId);
-    this.cachedCluster = undefined;
+    this.inflightSshSnapshots.delete(hostId);
+    this.invalidateClusterCache();
     this.emitClusterEvent('config');
   }
 
@@ -810,7 +963,7 @@ export class PotsBackendService implements PotsHostAdapter {
           startWaitMs: this.opsStartWaitMs,
         },
       });
-      await this.refreshClusterState();
+      await this.refreshClusterState({ force: true });
       this.emitClusterEvent('ops');
       return updatedBot;
     }
@@ -825,7 +978,7 @@ export class PotsBackendService implements PotsHostAdapter {
         stopWaitMs: this.opsStopWaitMs,
         startWaitMs: this.opsStartWaitMs,
       });
-      const nextState = await this.refreshClusterState();
+      const nextState = await this.refreshClusterState({ force: true });
       const updated = nextState.snapshot.bots.find((bot) => bot.id === botId) ?? restartedBot;
       this.emitClusterEvent('ops');
       return updated;
@@ -866,7 +1019,7 @@ export class PotsBackendService implements PotsHostAdapter {
           startWaitMs: this.opsStartWaitMs,
         },
       });
-      const nextState = await this.refreshClusterState();
+      const nextState = await this.refreshClusterState({ force: true });
       const refreshedHost = nextState.snapshot.hosts.find((item) => item.id === hostId) ?? result.host;
       const refreshedBots = nextState.snapshot.bots.filter((bot) => bot.hostId === hostId);
       this.emitClusterEvent('ops');
@@ -892,7 +1045,7 @@ export class PotsBackendService implements PotsHostAdapter {
         startWaitMs: this.opsStartWaitMs,
         now: Date.now(),
       });
-      const nextState = await this.refreshClusterState();
+      const nextState = await this.refreshClusterState({ force: true });
       const refreshedHost = nextState.snapshot.hosts.find((item) => item.id === hostId) ?? result.host;
       const refreshedBots = nextState.snapshot.bots.filter((bot) => bot.hostId === hostId);
       this.emitClusterEvent('ops');
@@ -1054,7 +1207,11 @@ export function registerPotsIpcHandlers(params: {
         timer = undefined;
       }
       for (const channel of Object.values(POTS_IPC_CHANNELS)) {
-        if (channel !== POTS_IPC_CHANNELS.EVENT_CLUSTER_UPDATED) {
+        if (
+          channel !== POTS_IPC_CHANNELS.EVENT_CLUSTER_UPDATED &&
+          channel !== POTS_IPC_CHANNELS.EVENT_WINDOW_ACTIVITY &&
+          channel !== POTS_IPC_CHANNELS.WINDOW_GET_ACTIVITY
+        ) {
           ipcMain.removeHandler(channel);
         }
       }

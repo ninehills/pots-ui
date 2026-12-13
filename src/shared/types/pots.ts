@@ -1,3 +1,5 @@
+import type { PotsIpcErrorCode } from '../ipcChannels.js';
+
 export type CostSource = 'native' | 'models_dev' | 'fallback' | 'local_free' | 'unknown';
 
 export type ModelBillingKind = 'subscription' | 'api-key' | 'local';
@@ -12,7 +14,25 @@ export type TopologyEdgeInteractionMode =
 
 export type HostConnectionMode = 'local' | 'ssh';
 export type HostReachability = 'online' | 'degraded' | 'offline';
+export type HostCollectionStatus = 'ok' | 'degraded' | 'error';
 export type ServiceManagerKind = 'launchd' | 'systemd' | 'systemd --user' | 'Task Scheduler';
+
+export interface HostCollectionError {
+  readonly code: PotsIpcErrorCode;
+  readonly summary: string;
+  readonly detail?: string;
+  readonly at: number;
+}
+
+export type WindowActivityState = 'active' | 'unfocused' | 'hidden';
+
+export interface WindowActivitySnapshot {
+  readonly state: WindowActivityState;
+  readonly isVisible: boolean;
+  readonly isMinimized: boolean;
+  readonly isFocused: boolean;
+  readonly updatedAt: number;
+}
 
 export type BotRuntimeStatus = 'working' | 'waiting' | 'idle' | 'error' | 'offline' | 'restarting';
 
@@ -59,6 +79,8 @@ export interface Host {
   };
   readonly potsHome: string;
   readonly reachability: HostReachability;
+  readonly collectionStatus?: HostCollectionStatus;
+  readonly collectionError?: HostCollectionError;
   readonly gateway: {
     readonly running: boolean;
     readonly pid?: number;
@@ -907,6 +929,8 @@ export interface PotsHostAdapter {
     readonly updatedBots: readonly Bot[];
   }>;
   onClusterUpdated?(listener: (event: ClusterUpdatedEvent) => void): () => void;
+  getWindowActivity?(): Promise<WindowActivitySnapshot>;
+  onWindowActivityChanged?(listener: (snapshot: WindowActivitySnapshot) => void): () => void;
 }
 
 export type ThemeMode = 'light' | 'dark';
