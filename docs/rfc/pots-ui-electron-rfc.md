@@ -1,15 +1,16 @@
-# pots-ui Electron 桌面应用与开源发布技术架构设计（RFC）
+# pots-ui Electron 桌面端、Node / Docker 服务端与开源发布技术架构设计（主 RFC）
 
 ## 1. 背景、目标与关键架构决策
 
 ### 1.1 设计范围与权限边界
-本文档对齐 [pots-ui 产品需求文档](../prd/pots-ui-prd.md)、`pi-durable-bot` 真实运行时源码、`bot.sqlite` 存储结构以及 `Models.dev` 目录协议，冻结 `pots-ui` Electron 桌面应用的工程目录、共享类型、IPC 通信契约、模型定价引擎、`gw_spans` 服务端分页协议、子 Agent 真实状态机、窗口活跃度三态联动与空闲 CPU 治理架构、拓扑连线活跃度视觉与防遮挡算法、零插件 SSH `stdin` 压缩传输与主机采集状态区分协议、受限宿主运维机制及开源防泄漏门禁。
+本文档对齐 [pots-ui 产品需求文档](../prd/pots-ui-prd.md)、[启动全局进度锁定与独立 Node / Docker 服务端技术架构设计](./pots-ui-server-and-startup-gate-rfc.md)、`pi-durable-bot` 真实运行时源码、`bot.sqlite` 存储结构以及 `Models.dev` 目录协议，冻结 `pots-ui` 桌面端与独立 Web 服务端的工程目录、共享类型、IPC 与同源 HTTP/SSE 通信契约、启动全局锁定状态机、模型定价引擎、`gw_spans` 服务端分页协议、子 Agent 真实状态机、窗口活跃度三态联动与空闲 CPU 治理架构、拓扑连线活跃度视觉与防遮挡算法、零插件 SSH `stdin` 压缩传输与容器 `.ssh:ro` 只读沙箱协议、受限宿主运维机制及开源防泄漏门禁。
 
-系统严格执行以下四项安全与权限边界：
+系统严格执行以下五项安全与权限边界：
 1. **只读观测主边界**：仅以只读方式访问 `control.sock`（`GET /status`、`GET /context`、`GET /children`）、`bot.sqlite` 及 Bot 配置文件（`bot.json`、`bot.json.error`、`AGENTS.md`、`responsibilities.md`、`notes.md`、`memory/MEMORY.md`、`memory/*.md`、`$POTS_HOME/settings.json`、`$POTS_HOME/memory/MEMORY.md`）。不提供创建或删除 Bot、编辑配置与记忆、发送聊天消息、增删定时器或例程的接口。
-2. **受限宿主运维范围**：仅提供重启单个 Bot、重启主机 Gateway、扫描本机 `$POTS_HOME`、配置本地扫描路径列表，以及添加、测试、扫描、移除 SSH 远端主机。
-3. **密钥零读取与双层脱敏**：禁止读取 `$POTS_HOME/secrets/` 目录下任何文件的字节内容；仅通过 `fs.existsSync` / `fs.statSync` 探测文件是否存在并格式化为 `secrets/<fileName> [secret]`，所有出站 JSON 与文本统一执行敏感键名与高熵令牌掩码。
-4. **生产集群硬保护锁**：在 `POTS_UI_TEST_MODE=1` 或 `POTS_UI_PROTECT_REAL_HOME=1` 下，主进程边界拦截任何针对本机默认目录 `~/.pots` 的 `restartBot` 与 `restartHostGateway` 请求并抛出 `ERR_PROTECTED_PRODUCTION_HOME`；真实重启自动化测试一律在独立临时夹具 `$POTS_HOME` 中执行。
+2. **受限宿主运维与可选全局只读锁**：默认仅开放重启单个 Bot、重启主机 Gateway、扫描本机 `$POTS_HOME`、配置本地扫描路径列表，以及添加、测试、扫描、移除 SSH 远端主机；当设置 `POTS_UI_READ_ONLY=1` 时，后端边界强制拦截全部配置写入、SSH 主机增删与 Bot/Gateway 重启请求（抛出 `ERR_READ_ONLY`，HTTP `403`）。
+3. **密钥零读取与双层脱敏**：禁止在业务层读取 `$POTS_HOME/secrets/` 目录下任何文件或 `.ssh` 私钥的字节内容；凭据文件仅通过 `fs.existsSync` / `fs.statSync` 探测存在性并格式化为 `secrets/<fileName> [secret]`，所有出站 JSON 与错误详情统一执行敏感键名、高熵令牌掩码及主目录 `~` 折叠。
+4. **生产集群硬保护锁**：在 `POTS_UI_TEST_MODE=1` 或 `POTS_UI_PROTECT_REAL_HOME=1` 下，后端边界拦截任何针对本机默认目录 `~/.pots` 的 `restartBot` 与 `restartHostGateway` 请求并抛出 `ERR_PROTECTED_PRODUCTION_HOME`；真实重启自动化测试一律在独立临时夹具 `$POTS_HOME` 中执行。
+5. **Web 服务端可选令牌鉴权**：设置 `POTS_UI_AUTH_TOKEN` 时，服务端采用 SHA-256 定长 `crypto.timingSafeEqual` 比对与服务端随机 `sessionId` 内存会话表（`HttpOnly; SameSite=Strict` Cookie + `Authorization: Bearer` 兼容）保护全部业务 `/api/*` 与 `/api/events` SSE 路由；未设置时允许内网或受控反向代理免鉴权直连。
 
 ### 1.2 核心架构方案对比与定案
 
@@ -22,6 +23,9 @@
 | 拓扑连线视觉语义与时间标签 | 以实线表示外部频道、虚线表示跨 Bot `@mention`，仅悬停时显示指标 | 正交解耦「时间活跃度 4 档（`<=1h` 加粗实线配有限入场脉冲与悬停按需流光 / `1~24h` 静态实线 / `>24h` 虚线 / 无消息极淡点虚线）」与「途径类型（色系 + 方向箭头 + `@`/`wake` 胶囊徽标）」，并在空白走廊执行确定性防碰撞时间胶囊排布 | 消除「24 小时内高频活跃 `@mention` 因虚线样式显得沉寂」的视觉歧义，用户首屏即可直接读取整网通信时效与拓扑热点 |
 | 空闲 CPU 治理与窗口生命周期门控 | 拓扑活跃连线与运行态节点维持 60fps 常驻无限 CSS 动画，仅依赖渲染层 `document.visibilityState` 控制固定 5s 全量轮询 | 主进程同步 `BrowserWindow` 三态活跃度（`active` / `unfocused` / `hidden`）；前端实施分级轮询（`5s` / `30s` / 暂停 + 切回 `active` 即时刷新）与按视图裁剪 IPC 扇出；主进程执行 Singleflight 合并与文件 `mtime` 缓存；动效改为有限入场静息 + 悬停按需激活，非 `active` 态全局 `animation-play-state: paused` | SVG 非合成属性 `stroke-dashoffset` 无限动画与多节点呼吸动画在空闲期持续触发主线程样式重算、光栅化与 GPU 合成，且窗口失焦退居后台时 `visibilityState` 仍为 `visible`；三态门控与静息动效在保留交互流向反馈的同时满足前台空闲 CPU `< 5%`、后台 CPU `< 1%` 指标 |
 | SSH 远端大载荷传输与采集状态建模 | 将请求与动态定价表经远端 `sh` 环境变量导出，采集失败时回退构造 `gateway.running = false` 与空 Bot 列表并写入缓存 | 将 `{ modules, request }` 合并经 `gzip + Base64` 通过 `stdin` heredoc 传入远端 `node -e` 并挂载至 `globalThis.__POTS_UI_REMOTE_REQUEST__`（0 字节 payload 环境变量），远端按优先级探测并实测校验 Node 主版本 `>= 24`；在 `Host` 引入 `collectionStatus`（`'ok' \| 'degraded' \| 'error'`）与结构化脱敏 `collectionError`，仅缓存 `'ok'` 快照 | 注入完整 `Models.dev` 动态定价目录后单次请求超过 370 KB，经环境变量传输会触发 Linux 内核 `MAX_ARG_STRLEN`（128 KB）上限导致 `execve` `E2BIG`（退出码 `126`）；结构化三态模型严格区分「采集失败（状态未知）」「同步异常（降级展示上次成功快照）」与「已连通且 Gateway 确实停机」 |
+| 启动全局进度锁定与底层交互阻断 | 仅使用布尔标志叠加 CSS `pointer-events: none` 半透明遮罩，异常时仅弹出临时 Toast | 引入 `StartupGateState` 四态判别联合状态机（`authenticating` / `bootstrapping` / `ready` / `error`，20s 硬超时与世代号防重入重试），对底层 `#pots-app-shell` 施加原生 `inert` 属性灰化锁定并抑制空态引导闪烁，进入 `ready` 后将遮罩组件从 DOM 彻底卸载 | `inert` 同时阻断指针命中、滚轮与键盘 `Tab` 焦点穿透，且不阻塞操作系统原生窗口关闭与最小化；解锁彻底卸载 DOM 节点确保 Run 05 前台 `< 5%`、后台 `< 1%` 空闲 CPU 零回退 |
+| 独立 HTTP 服务端与纯 Node 核心解耦 | 引入 Express/Fastify + `ws` 外部运行时依赖或维护独立服务端业务副本 | 从 `ipcHandlers.ts` 抽离零 Electron 依赖的 `src/main/backendService.ts`（由独立 `tsconfig.server.json` 强制编译校验），构建基于 Node 24 原生 `node:http` + SSE（`/api/events`）+ 同源静态托管的 `src/server/`，前端按 `window.potsApi` 自动切换 `IpcPotsHostAdapter` 与 `HttpPotsHostAdapter` | 零新增运行时 npm 依赖，Electron `app.asar` 与 Docker 运行层均保持纯净；桌面端与 Web 端 100% 共享同一套后端采集核与领域类型 |
+| Docker 容器宿主机 `.ssh:ro` 只读挂载适配 | 直接挂载 `-v ~/.ssh:/root/.ssh:ro` 由容器内 OpenSSH 原样直读 | 只读挂载源目录（默认 `/mnt/host-ssh:ro`）并经 `SshRuntimeSandbox` 在内存临时目录构建归属当前进程 UID、`0700`/`0600` 权限、注入 `IgnoreUnknown UseKeychain,AddKeysToAgent`、重写宿主机路径并附带可写 `known_hosts`（默认 `StrictHostKeyChecking=accept-new`）的影子沙箱 | 一次性解决跨平台 UID/权限不匹配（`Bad owner or permissions`）、macOS `UseKeychain` 指令不兼容、宿主机绝对路径失效与只读卷无法记录新主机指纹问题，保证宿主机 `.ssh` 零修改且私钥零持久化 |
 
 ---
 
@@ -32,6 +36,9 @@
 ```text
 pots-ui/
 ├── .gitignore
+├── .dockerignore                           # Docker 构建上下文排除清单（排除 tests/docs/release/secrets 及本地隐藏目录）
+├── Dockerfile                              # 生产级多阶段构建镜像（Node 24 + openssh-client，零 node_modules 运行层）
+├── docker-compose.yml                      # 容器编排示例（默认只读挂载宿主机 ~/.ssh:/mnt/host-ssh:ro）
 ├── LICENSE
 ├── README.md
 ├── README.zh-CN.md
@@ -40,6 +47,7 @@ pots-ui/
 ├── index.html
 ├── tsconfig.json
 ├── tsconfig.main.json
+├── tsconfig.server.json                    # 纯 Node 服务端编译配置（排除 Electron 模块，输出至 dist-server/）
 ├── tsconfig.renderer.json
 ├── vite.config.ts
 ├── vitest.config.ts
@@ -49,31 +57,38 @@ pots-ui/
 │   ├── prd/
 │   │   └── pots-ui-prd.md
 │   └── rfc/
-│       └── pots-ui-electron-rfc.md
+│       ├── pots-ui-electron-rfc.md
+│       └── pots-ui-server-and-startup-gate-rfc.md
 ├── src/
 │   ├── shared/
 │   │   ├── types/
-│   │   │   └── pots.ts                     # 前后端唯一共享领域模型与契约类型
-│   │   ├── ipcChannels.ts                  # 21 个 IPC 通道名常量与 13 个结构化错误码定义
+│   │   │   └── pots.ts                     # 前后端唯一共享领域模型、StartupGateState 与契约类型
+│   │   ├── ipcChannels.ts                  # 21 个 IPC 通道名常量与 15 个结构化错误码定义
 │   │   ├── modelPricing.ts                 # 纯函数模型前缀归一化、内置离线兜底单价表与分项/阶梯计费器
 │   │   └── redact.ts                       # 纯函数密钥掩码与路径脱敏规范化工具
 │   ├── main/
 │   │   ├── index.ts                        # Electron 生命周期、BrowserWindow 创建、三态活跃度广播、CSP 与导航锁
-│   │   ├── windowActivity.ts               # 纯函数窗口三态活跃度推导模块（可内聚于 index.ts 或独立导出供集成测试调用）
-│   │   ├── runtimeConfig.ts                # userData 配置读写与 POTS_UI_* 环境变量解析（无 mode 字段）
+│   │   ├── windowActivity.ts               # 纯函数窗口三态活跃度推导模块
+│   │   ├── runtimeConfig.ts                # userData 配置读写与 POTS_UI_* 环境变量解析
 │   │   ├── safetyGuard.ts                  # 生产 ~/.pots 硬保护锁与路径边界校验
-│   │   ├── ipcHandlers.ts                  # PotsBackendService 与 ipcMain.handle 注册
+│   │   ├── backendService.ts               # 零 Electron 依赖的纯 Node 核心服务 PotsBackendService 与边界入参校验
+│   │   ├── ipcHandlers.ts                  # Electron ipcMain.handle 薄绑定层（重导出 PotsBackendService）
 │   │   ├── pricing/
 │   │   │   └── modelPricingService.ts      # Models.dev 异步同步、userData 原子缓存 (24h TTL) 与热更新服务
 │   │   ├── collectors/
 │   │   │   ├── localCollector.ts           # 本机多 $POTS_HOME、control.sock 与配置文件只读采集
 │   │   │   ├── sqliteReader.ts             # node:sqlite 只读快照、子 Agent 7 态状态机、gw_spans 两阶段分页
-│   │   │   ├── sshConfigParser.ts          # ~/.ssh/config（含 Include）递归解析
-│   │   │   ├── sshCollector.ts             # /usr/bin/ssh 参数数组零插件探测与远端 node JSON 采集
-│   │   │   ├── sshRemoteWorker.ts          # 自包含远端只读采集 Worker 打包器（内联 modelPricing）
+│   │   │   ├── sshRuntimeSandbox.ts        # 只读 .ssh 挂载运行时 0700/0600 影子沙箱与跨平台配置净化器
+│   │   │   ├── sshConfigParser.ts          # ~/.ssh/config（含 Include 与 POTS_UI_SSH_DIR）递归解析
+│   │   │   ├── sshCollector.ts             # /usr/bin/ssh 参数数组零插件探测与远端 node stdin gzip 采集
+│   │   │   ├── sshRemoteWorker.ts          # 自包含远端只读采集 Worker 打包器
 │   │   │   └── topologyBuilder.ts          # 具名端点聚合、跨 Bot 连线与 EdgeRecencyTier 推导
 │   │   └── ops/
 │   │       └── hostOps.ts                  # 单 Bot 零改配置重启与 Gateway 重启（区分系统服务与夹具）
+│   ├── server/
+│   │   ├── index.ts                        # 独立 Node HTTP 服务端 CLI 入口与优雅停机
+│   │   ├── httpServer.ts                   # 原生 node:http 路由分发、SSE 推送、同源静态托管与统一错误脱敏
+│   │   └── auth.ts                         # POTS_UI_AUTH_TOKEN timingSafeEqual 校验与内存 HttpOnly 会话管理
 │   ├── preload/
 │   │   └── index.ts                        # contextBridge.exposeInMainWorld('potsApi', ...)
 │   └── renderer/
@@ -83,15 +98,20 @@ pots-ui/
 │       ├── vite-env.d.ts
 │       ├── types/
 │       │   └── pots.ts                     # 重导出 `export * from '../../shared/types/pots'`
+│       ├── hooks/
+│       │   └── useWindowActivity.ts        # 原生 BrowserWindow 与浏览器可见性/焦点三态融合 Hook
 │       ├── services/
-│       │   └── potsAdapter.ts              # 唯一真实 IPC 适配器 IpcPotsHostAdapter
+│       │   └── potsAdapter.ts              # 运行时自动切换 IpcPotsHostAdapter 与 HttpPotsHostAdapter
 │       ├── utils/
 │       │   ├── format.ts                   # 数字、金额（高精度微额自适应）、相对时间格式化
+│       │   ├── hostCollection.ts           # 四态主机呈现与扫描提示构建工具
 │       │   ├── subagentTree.ts             # 纯函数子 Agent 树计数、扁平化、筛选与会话条目匹配
+│       │   ├── tokenBuckets.ts             # Token 分桶辅助工具
 │       │   ├── topologyLayout.ts           # 双侧容器与两级重心亲和度坐标计算
+│       │   ├── tracePageSync.ts            # Trace 分页同步辅助工具
 │       │   └── edgeBadgeLayout.ts          # 时间胶囊走廊安全锚点、扇出/双向归并与扫线防碰撞算法
 │       └── components/
-│           ├── common/
+│           ├── common/                     # 含 StartupGateOverlay.tsx、StatusBadge.tsx、ToastContainer.tsx 等
 │           ├── layout/
 │           ├── topology/
 │           ├── detail/
@@ -99,8 +119,8 @@ pots-ui/
 └── tests/
     ├── fixtures/
     │   └── createPotsFixture.ts            # 支持多主机/多活跃档连线/多页 Trace/多态子 Agent 的真实 SQLite 夹具
-    ├── integration/                        # Vitest 自动化集成测试套件（零单元测试）
-    └── e2e/                                # Playwright _electron 真实窗口点击 E2E 与公开截图生成套件
+    ├── integration/                        # Vitest 自动化集成测试套件（覆盖本地/SSH/HTTP Server/沙箱，零单元测试）
+    └── e2e/                                # Playwright Electron 与浏览器 Web/Docker 容器 E2E 验收套件
 ```
 
 ### 2.2 并发 Worktree 物理隔离边界
@@ -135,14 +155,18 @@ pots-ui/
 | `src/renderer/App.tsx`、`BotDetailWorkspace.tsx`、`LiveSessionTab.tsx` | 状态清理 | 移除 `currentDataSourceMode`、`handleSwitchDataSourceMode` 及向下透传的 `dataSourceMode` Props；结合窗口三态活跃度（`active` / `unfocused` / `hidden`）执行分级定时轮询与切回前台即时刷新 |
 | `README.md` & `README.zh-CN.md` | 文档清理 | 移除 `POTS_UI_MODE` 环境变量行与所有 `Demo Mode` 特性/排障描述，更新 `Models.dev` 定价缓存环境变量说明 |
 
-### 2.4 构建打包与 Electron 进程隔离配置
+### 2.4 构建打包、服务端编译与 CSP 双端安全配置
 1. **构建与打包脚本（`package.json`）**：
-   - `"typecheck"`: `tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit`
-   - `"build:main"`: `tsc -p tsconfig.main.json && esbuild src/preload/index.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload/index.cjs`
+   - `"typecheck"`: `tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.renderer.json --noEmit`
+   - `"build:main"`: `tsc -b --force tsconfig.main.json && esbuild src/preload/index.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload/index.cjs`
+   - `"build:server"`: `tsc -b --force tsconfig.server.json`（编译至 `dist-server/`，零 Electron 依赖）
    - `"build:renderer"`: `vite build`（`base: './'`, `outDir: 'dist/renderer'`）
-   - `"build"`: `npm run typecheck && npm run build:main && npm run build:renderer`
-   - `"pack"`: `npm run build && electron-builder --dir`（每次合入验收前必须重新执行 `npm run pack`，确保 `release/` 下的 `.app` 包内 `app.asar` 与最新 `dist-electron/`、`dist/renderer/` 完全同步）。
-2. **Electron 安全基线**：保持 `contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`、`webSecurity: true`、拦截外部导航与新窗口打开、生产环境施加严格 CSP（渲染进程 `connect-src 'none'`；`Models.dev` 定价拉取仅在 Electron 主进程内由受控超时 `fetch` 执行，渲染进程零外网访问权限）。
+   - `"build"`: `npm run typecheck && npm run build:main && npm run build:server && npm run build:renderer`
+   - `"start:server"`: `node dist-server/server/index.js`（默认监听 `127.0.0.1:18148`，支持 `POTS_UI_HOST` 与 `POTS_UI_PORT`/`PORT` 覆盖）
+   - `"pack"`: `npm run build && electron-builder --dir`（`electron-builder.yml` 白名单仅收纳 `dist/renderer/**/*`、`dist-electron/**/*`、`package.json`，确保 `app.asar` 不包含 `dist-server/`、`Dockerfile`、`tests/`、`docs/` 等文件）。
+2. **Electron 与 Web 同源安全基线**：
+   - Electron 端保持 `contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`、`webSecurity: true`、拦截外部导航与新窗口打开，`onHeadersReceived` 强制下发 `connect-src 'none'; form-action 'none'`（渲染进程零网络访问，`Models.dev` 定价拉取仅在 Node 后端进程内由受控超时 `fetch` 执行）；
+   - `vite.config.ts` 生产构建注入 `index.html` 的 `<meta>` CSP 设为 `connect-src 'self'; form-action 'self'`，使 Web 服务端模式下浏览器仅可访问同源 `/api/*` 与 `/api/events` SSE，同时在 Electron 模式下与响应头取最严交集仍保持 `connect-src 'none'`。详细 HTTP 路由、鉴权与 Docker `.ssh:ro` 沙箱契约见 [pots-ui-server-and-startup-gate-rfc.md](./pots-ui-server-and-startup-gate-rfc.md)。
 
 ---
 
@@ -181,6 +205,8 @@ export type PotsIpcErrorCode =
   | 'ERR_NOT_FOUND'
   | 'ERR_INVALID_INPUT'
   | 'ERR_IPC_UNAVAILABLE'
+  | 'ERR_UNAUTHORIZED'
+  | 'ERR_READ_ONLY'
   | 'ERR_SQLITE_BUSY'
   | 'ERR_SQLITE_CORRUPT'
   | 'ERR_SSH_AUTH'
@@ -193,10 +219,12 @@ export type PotsIpcErrorCode =
   | 'ERR_PROTECTED_PRODUCTION_HOME';
 ```
 
-运行时 `IPC_ERROR_CODE_SET` 同步收录上述全部 13 个错误码。主机与远端采集相关错误码的分类边界冻结如下：
+运行时 `IPC_ERROR_CODE_SET` 同步收录上述全部 15 个错误码。主机采集、鉴权与只读保护相关错误码的分类边界冻结如下：
 
 | 错误码 | 触发条件与分类边界 |
 | :--- | :--- |
+| `ERR_UNAUTHORIZED` | Web 服务端配置了非空 `POTS_UI_AUTH_TOKEN`，且请求未携带有效 `pots_ui_session` 会话 Cookie 或有效 `Authorization: Bearer` 令牌（HTTP `401`） |
+| `ERR_READ_ONLY` | 运行时启用 `POTS_UI_READ_ONLY=1` 只读锁定，拦截配置修改、SSH 连接测试与主机增删、单 Bot 重启及 Gateway 重启请求（HTTP `403`） |
 | `ERR_SSH_TIMEOUT` | `/usr/bin/ssh` 握手或远端采集脚本执行超过超时阈值（默认总超时 `15000ms`，TCP 连接超时 `ConnectTimeout=6`） |
 | `ERR_SSH_AUTH` | `ssh` 进程以退出码 `255` 终止，或 `stderr` 包含连接与认证失败特征（`Permission denied`、`Host key verification failed`、`Connection refused`、`Could not resolve`、`No route to host`） |
 | `ERR_SSH_REMOTE_NODE` | 已进入远端 Shell 会话，但候选路径均未找到可执行 `node`，或检测到的全部候选 `node` 主版本号 `< 24`（缺失内置 `node:sqlite`） |
@@ -267,12 +295,56 @@ export interface LocalHomeProbeSummary {
   readonly botCount: number;
 }
 
+export type PotsRuntimeKind = 'electron' | 'server';
+
+export type StartupBootstrapStage =
+  | 'probing-session'
+  | 'loading-config'
+  | 'collecting-cluster'
+  | 'finalizing';
+
+export type StartupGateState =
+  | {
+      readonly kind: 'authenticating';
+      readonly authError?: string;
+      readonly submitting: boolean;
+    }
+  | {
+      readonly kind: 'bootstrapping';
+      readonly attempt: number;
+      readonly startedAt: number;
+      readonly stage: StartupBootstrapStage;
+      readonly completedSteps: number;
+      readonly totalSteps: number;
+    }
+  | {
+      readonly kind: 'ready';
+      readonly readyAt: number;
+    }
+  | {
+      readonly kind: 'error';
+      readonly attempt: number;
+      readonly code?: PotsIpcErrorCode;
+      readonly summary: string;
+      readonly detail?: string;
+      readonly timedOut: boolean;
+    };
+
+export interface ServerAuthSessionStatus {
+  readonly authRequired: boolean;
+  readonly authenticated: boolean;
+  readonly readOnly: boolean;
+}
+
 export interface AppRuntimeConfig {
   readonly localPotsHomes: readonly string[];
   readonly effectiveLocalHomes: readonly LocalHomeProbeSummary[];
   readonly pollIntervalMs: number;
   readonly isTestMode: boolean;
   readonly protectedRealHome: boolean;
+  readonly readOnly?: boolean;
+  readonly runtimeKind?: PotsRuntimeKind;
+  readonly authRequired?: boolean;
 }
 
 export interface AppRuntimeConfigPatch {
