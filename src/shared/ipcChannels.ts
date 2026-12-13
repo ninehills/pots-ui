@@ -30,6 +30,8 @@ export type PotsIpcErrorCode =
   | 'ERR_NOT_FOUND'
   | 'ERR_INVALID_INPUT'
   | 'ERR_IPC_UNAVAILABLE'
+  | 'ERR_UNAUTHORIZED'
+  | 'ERR_READ_ONLY'
   | 'ERR_SQLITE_BUSY'
   | 'ERR_SQLITE_CORRUPT'
   | 'ERR_SSH_AUTH'
@@ -45,6 +47,8 @@ const IPC_ERROR_CODE_SET: ReadonlySet<string> = new Set<PotsIpcErrorCode>([
   'ERR_NOT_FOUND',
   'ERR_INVALID_INPUT',
   'ERR_IPC_UNAVAILABLE',
+  'ERR_UNAUTHORIZED',
+  'ERR_READ_ONLY',
   'ERR_SQLITE_BUSY',
   'ERR_SQLITE_CORRUPT',
   'ERR_SSH_AUTH',

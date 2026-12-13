@@ -3,6 +3,7 @@
 node_modules/
 dist/
 dist-electron/
+dist-server/
 release/
 coverage/
 playwright-report/

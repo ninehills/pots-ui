@@ -594,12 +594,56 @@ export interface LocalHomeProbeSummary {
   readonly botCount: number;
 }
 
+export type PotsRuntimeKind = 'electron' | 'server';
+
+export type StartupBootstrapStage =
+  | 'probing-session'
+  | 'loading-config'
+  | 'collecting-cluster'
+  | 'finalizing';
+
+export type StartupGateState =
+  | {
+      readonly kind: 'authenticating';
+      readonly authError?: string;
+      readonly submitting: boolean;
+    }
+  | {
+      readonly kind: 'bootstrapping';
+      readonly attempt: number;
+      readonly startedAt: number;
+      readonly stage: StartupBootstrapStage;
+      readonly completedSteps: number;
+      readonly totalSteps: number;
+    }
+  | {
+      readonly kind: 'ready';
+      readonly readyAt: number;
+    }
+  | {
+      readonly kind: 'error';
+      readonly attempt: number;
+      readonly code?: PotsIpcErrorCode;
+      readonly summary: string;
+      readonly detail?: string;
+      readonly timedOut: boolean;
+    };
+
+export interface ServerAuthSessionStatus {
+  readonly authRequired: boolean;
+  readonly authenticated: boolean;
+  readonly readOnly: boolean;
+}
+
 export interface AppRuntimeConfig {
   readonly localPotsHomes: readonly string[];
   readonly effectiveLocalHomes: readonly LocalHomeProbeSummary[];
   readonly pollIntervalMs: number;
   readonly isTestMode: boolean;
   readonly protectedRealHome: boolean;
+  readonly readOnly?: boolean;
+  readonly runtimeKind?: PotsRuntimeKind;
+  readonly authRequired?: boolean;
 }
 
 export interface AppRuntimeConfigPatch {

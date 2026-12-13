@@ -8,10 +8,12 @@
   "main": "dist-electron/main/index.js",
   "scripts": {
     "dev": "npm run build:main && sh -c 'npx vite --host 127.0.0.1 --port 18140 --strictPort & VITE_PID=$!; trap \"kill $VITE_PID 2>/dev/null || true\" EXIT INT TERM; until curl -sf http://127.0.0.1:18140 >/dev/null 2>&1; do sleep 0.2; done; POTS_UI_DEV_SERVER_URL=http://127.0.0.1:18140 npx electron .'",
-    "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
     "build:main": "tsc -b --force tsconfig.main.json && esbuild src/preload/index.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload/index.cjs",
+    "build:server": "tsc -b --force tsconfig.server.json",
     "build:renderer": "vite build",
-    "build": "npm run typecheck && npm run build:main && npm run build:renderer",
+    "build": "npm run typecheck && npm run build:main && npm run build:server && npm run build:renderer",
+    "start:server": "node dist-server/server/index.js",
     "test:integration": "POTS_UI_TEST_MODE=1 POTS_UI_PROTECT_REAL_HOME=1 vitest run --config vitest.config.ts",
     "test:e2e": "npm run build && POTS_UI_TEST_MODE=1 POTS_UI_PROTECT_REAL_HOME=1 playwright test --config playwright.config.ts",
     "pack": "npm run build && electron-builder --dir"
