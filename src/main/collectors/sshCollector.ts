@@ -35,6 +35,12 @@ import {
   isProductionProtectionEnabled,
 } from '../safetyGuard.js';
 import type { PersistedSshHostRecord } from './sshConfigParser.js';
+import {
+  resolveStrictHostKeyChecking,
+  type PreparedSshRuntime,
+  type SshRuntimeSandbox,
+  type SshStrictHostKeyCheckingMode,
+} from './sshRuntimeSandbox.js';
 import type {
   RemoteBotDetailPayload,
   RemoteConversationPagePayload,
@@ -100,6 +106,7 @@ export interface SshCollectorContext {
   readonly homeDir: string;
   readonly timeoutMs: number;
   readonly pricingCatalog?: Readonly<Record<string, ModelPriceEntry>>;
+  readonly sshSandbox?: SshRuntimeSandbox;
 }
 
 export interface SshHostSnapshotResult {
@@ -233,9 +240,29 @@ export function validateSshConnectionInput(input: SshConnectionInput): void {
   }
 }
 
-export function buildSshArgs(input: SshConnectionInput, homeDir: string): string[] {
+export interface BuildSshArgsOptions {
+  readonly runtime?: PreparedSshRuntime;
+  readonly sandbox?: SshRuntimeSandbox;
+  readonly strictHostKeyChecking?: SshStrictHostKeyCheckingMode;
+}
+
+export function buildSshArgs(
+  input: SshConnectionInput,
+  homeDir: string,
+  options?: BuildSshArgsOptions,
+): string[] {
   validateSshConnectionInput(input);
+  const runtime = options?.runtime;
+  const resolvedIdentityFile =
+    input.authMethod === 'identity-file' && input.identityFile
+      ? options?.sandbox
+        ? options.sandbox.mapIdentityFile(input.identityFile)
+        : expandLocalHome(input.identityFile, homeDir)
+      : undefined;
+  const strictMode = options?.strictHostKeyChecking ?? runtime?.strictHostKeyChecking;
+
   return [
+    ...(runtime?.effectiveConfigPath ? ['-F', runtime.effectiveConfigPath] : []),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -248,11 +275,11 @@ export function buildSshArgs(input: SshConnectionInput, homeDir: string): string
     'ControlMaster=no',
     '-o',
     'ControlPath=none',
+    ...(runtime?.knownHostsPath ? ['-o', `UserKnownHostsFile=${runtime.knownHostsPath}`] : []),
+    ...(strictMode ? ['-o', `StrictHostKeyChecking=${strictMode}`] : []),
     '-p',
     String(input.port),
-    ...(input.authMethod === 'identity-file' && input.identityFile
-      ? ['-i', expandLocalHome(input.identityFile, homeDir)]
-      : []),
+    ...(resolvedIdentityFile ? ['-i', resolvedIdentityFile] : []),
     '--',
     `${input.user}@${input.host}`,
     'sh',
@@ -331,7 +358,25 @@ function executeSshScript(params: {
   readonly context: SshCollectorContext;
 }): Promise<SshExecOutcome> {
   const sshBin = params.context.env.POTS_UI_SSH_BIN || '/usr/bin/ssh';
-  const args = buildSshArgs(params.input, params.context.homeDir);
+  const runtime = params.context.sshSandbox?.prepare();
+  const explicitConfigPath = params.context.env.POTS_UI_SSH_CONFIG_PATH?.trim();
+  const fallbackRuntime: PreparedSshRuntime | undefined =
+    runtime ??
+    (explicitConfigPath && explicitConfigPath.length > 0
+      ? {
+          active: false,
+          sourceDir: path.dirname(expandLocalHome(explicitConfigPath, params.context.homeDir)),
+          sourceConfigPath: expandLocalHome(explicitConfigPath, params.context.homeDir),
+          effectiveConfigPath: expandLocalHome(explicitConfigPath, params.context.homeDir),
+          strictHostKeyChecking: resolveStrictHostKeyChecking(params.context.env),
+        }
+      : undefined);
+  const args = buildSshArgs(params.input, params.context.homeDir, {
+    ...(fallbackRuntime ? { runtime: fallbackRuntime } : {}),
+    ...(params.context.sshSandbox ? { sandbox: params.context.sshSandbox } : {}),
+    strictHostKeyChecking:
+      fallbackRuntime?.strictHostKeyChecking ?? resolveStrictHostKeyChecking(params.context.env),
+  });
   const startedAt = Date.now();
 
   return new Promise<SshExecOutcome>((resolve) => {
@@ -438,11 +483,26 @@ function parseRemoteJsonEnvelope(stdout: string): ParsedRemoteEnvelope | undefin
   }
 }
 
-function formatRedactedErrorDetail(raw: string | undefined): string | undefined {
+export function formatRedactedErrorDetail(
+  raw: string | undefined,
+  options?: {
+    readonly homeDir?: string;
+    readonly sandbox?: SshRuntimeSandbox;
+  },
+): string | undefined {
   if (!raw) {
     return undefined;
   }
-  const normalized = redactText(raw)
+  let text = options?.sandbox ? options.sandbox.redactSandboxText(raw) : raw;
+  if (options?.homeDir && options.homeDir.length > 0) {
+    const normalizedHome = options.homeDir.endsWith('/')
+      ? options.homeDir.slice(0, -1)
+      : options.homeDir;
+    if (normalizedHome.length > 0 && text.includes(normalizedHome)) {
+      text = text.split(normalizedHome).join('~');
+    }
+  }
+  const normalized = redactText(text)
     .replace(HOME_DIR_PATH_PATTERN, '~')
     .replace(/\s+/g, ' ')
     .trim();
@@ -477,11 +537,14 @@ export function classifySshFailure(params: {
   readonly envelope?: ParsedRemoteEnvelope;
   readonly timeoutMs: number;
   readonly now: number;
+  readonly homeDir?: string;
+  readonly sandbox?: SshRuntimeSandbox;
 }): HostCollectionError {
-  const { outcome, envelope, timeoutMs, now } = params;
+  const { outcome, envelope, timeoutMs, now, homeDir, sandbox } = params;
+  const redactOpts = { ...(homeDir ? { homeDir } : {}), ...(sandbox ? { sandbox } : {}) };
 
   if (outcome.timedOut) {
-    const detail = formatRedactedErrorDetail(`SSH 采集超时（>${timeoutMs} ms）`);
+    const detail = formatRedactedErrorDetail(`SSH 采集超时（>${timeoutMs} ms）`, redactOpts);
     return {
       code: 'ERR_SSH_TIMEOUT',
       summary: summarizeErrorCode('ERR_SSH_TIMEOUT'),
@@ -492,7 +555,7 @@ export function classifySshFailure(params: {
 
   if (envelope && !envelope.ok) {
     const code: PotsIpcErrorCode = envelope.code ?? 'ERR_SSH_EXEC';
-    const detail = formatRedactedErrorDetail(envelope.error ?? outcome.stderr);
+    const detail = formatRedactedErrorDetail(envelope.error ?? outcome.stderr, redactOpts);
     return {
       code,
       summary: summarizeErrorCode(code),
@@ -504,6 +567,7 @@ export function classifySshFailure(params: {
   if (outcome.exitCode === 255 || SSH_AUTH_STDERR_PATTERN.test(outcome.stderr)) {
     const detail = formatRedactedErrorDetail(
       outcome.stderr || `SSH 退出码 ${String(outcome.exitCode)}`,
+      redactOpts,
     );
     return {
       code: 'ERR_SSH_AUTH',
@@ -519,7 +583,7 @@ export function classifySshFailure(params: {
       : outcome.stdout.trim().length > 0
         ? '远端返回非合法 JSON 输出'
         : `远端命令退出码 ${String(outcome.exitCode)}`;
-  const detail = formatRedactedErrorDetail(fallbackDetail);
+  const detail = formatRedactedErrorDetail(fallbackDetail, redactOpts);
   return {
     code: 'ERR_SSH_EXEC',
     summary: summarizeErrorCode('ERR_SSH_EXEC'),
@@ -555,6 +619,8 @@ async function invokeRemoteWorker<T>(params: {
       outcome,
       timeoutMs: params.context.timeoutMs,
       now: Date.now(),
+      homeDir: params.context.homeDir,
+      ...(params.context.sshSandbox ? { sandbox: params.context.sshSandbox } : {}),
     });
     const detail = classified.detail ?? `SSH 退出码 ${String(outcome.exitCode)}`;
     throw createIpcError(classified.code, `远端执行 ${params.actionLabel} 失败: ${detail}`);
@@ -563,8 +629,10 @@ async function invokeRemoteWorker<T>(params: {
   if (!envelope.ok || !envelope.result) {
     const code = envelope.code ?? params.fallbackErrorCode;
     const errText =
-      formatRedactedErrorDetail(envelope.error ?? outcome.stderr) ??
-      `远端 ${params.actionLabel} 失败`;
+      formatRedactedErrorDetail(envelope.error ?? outcome.stderr, {
+        homeDir: params.context.homeDir,
+        ...(params.context.sshSandbox ? { sandbox: params.context.sshSandbox } : {}),
+      }) ?? `远端 ${params.actionLabel} 失败`;
     throw createIpcError(code, errText);
   }
 
@@ -665,7 +733,10 @@ export async function testSshConnection(params: {
 
   if (outcome.exitCode !== 0 && outcome.stdout.trim().length === 0) {
     const errDetail =
-      formatRedactedErrorDetail(outcome.stderr) ?? `SSH 退出码 ${String(outcome.exitCode)}`;
+      formatRedactedErrorDetail(outcome.stderr, {
+        homeDir: params.context.homeDir,
+        ...(params.context.sshSandbox ? { sandbox: params.context.sshSandbox } : {}),
+      }) ?? `SSH 退出码 ${String(outcome.exitCode)}`;
     return {
       ok: false,
       latencyMs: outcome.latencyMs,
@@ -698,9 +769,13 @@ export async function testSshConnection(params: {
 
   const envelope = parseRemoteJsonEnvelope(outcome.stdout);
   if (!envelope || !envelope.ok || !envelope.result) {
+    const redactOpts = {
+      homeDir: params.context.homeDir,
+      ...(params.context.sshSandbox ? { sandbox: params.context.sshSandbox } : {}),
+    };
     const step2Detail =
-      formatRedactedErrorDetail(envelope?.error) ??
-      formatRedactedErrorDetail(outcome.stderr) ??
+      formatRedactedErrorDetail(envelope?.error, redactOpts) ??
+      formatRedactedErrorDetail(outcome.stderr, redactOpts) ??
       '远端探测返回非预期格式';
     return {
       ok: false,
@@ -811,6 +886,8 @@ export async function collectSshHostSnapshot(params: {
       envelope,
       timeoutMs: params.context.timeoutMs,
       now: params.now,
+      homeDir: params.context.homeDir,
+      ...(params.context.sshSandbox ? { sandbox: params.context.sshSandbox } : {}),
     });
 
     if (params.cachedSnapshot && params.cachedSnapshot.host.collectionStatus !== 'error') {

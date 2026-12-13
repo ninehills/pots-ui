@@ -1,0 +1,30 @@
+services:
+  pots-ui:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pots-ui:latest
+    container_name: pots-ui
+    restart: unless-stopped
+    ports:
+      - "${POTS_UI_PORT:-18148}:18148"
+    environment:
+      POTS_UI_HOST: "0.0.0.0"
+      POTS_UI_PORT: "18148"
+      POTS_UI_USER_DATA_DIR: "/data/pots-ui"
+      POTS_UI_SSH_DIR: "/mnt/host-ssh"
+      POTS_UI_AUTH_TOKEN: "${POTS_UI_AUTH_TOKEN:-}"
+      POTS_UI_READ_ONLY: "${POTS_UI_READ_ONLY:-0}"
+      POTS_UI_SSH_STRICT_HOST_KEY_CHECKING: "${POTS_UI_SSH_STRICT_HOST_KEY_CHECKING:-accept-new}"
+      # Optional: uncomment together with the host-pots volume below to inspect a local $POTS_HOME read-only
+      # POTS_UI_LOCAL_HOMES: "/mnt/host-pots"
+    volumes:
+      - "${POTS_UI_HOST_SSH_DIR:-~/.ssh}:/mnt/host-ssh:ro"
+      - "pots-ui-data:/data/pots-ui"
+      # Optional: mount local $POTS_HOME in read-only mode
+      # - "${POTS_HOME:-~/.pots}:/mnt/host-pots:ro"
+    security_opt:
+      - "no-new-privileges:true"
+
+volumes:
+  pots-ui-data:

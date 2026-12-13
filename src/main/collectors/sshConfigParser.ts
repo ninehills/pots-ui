@@ -230,6 +230,7 @@ export function parseSshConfigCandidatesWithFiles(params: {
   readonly homeDir: string;
   readonly defaultUser: string;
   readonly existingAliases: ReadonlySet<string>;
+  readonly formatIdentityFilePath?: (rawPath: string) => string;
 }): ParsedSshConfigCandidatesResult {
   const watchedPaths = new Set<string>([params.sshConfigPath]);
   if (!fs.existsSync(params.sshConfigPath)) {
@@ -289,8 +290,16 @@ export function parseSshConfigCandidatesWithFiles(params: {
       }
     }
 
-    const displayIdentityFile = identityFile
-      ? formatDisplayPath(identityFile, params.homeDir)
+    const mappedIdentityFile = identityFile
+      ? params.formatIdentityFilePath
+        ? params.formatIdentityFilePath(identityFile)
+        : identityFile
+      : undefined;
+    const displayIdentityFile = mappedIdentityFile
+      ? formatDisplayPath(mappedIdentityFile, params.homeDir).replace(
+          /^(?:\/Users\/|\/home\/)[^/]+\/\.ssh(\/.*)?$/,
+          (_match, suffix: string | undefined) => `~/.ssh${suffix ?? ''}`,
+        )
       : undefined;
 
     candidates.push({

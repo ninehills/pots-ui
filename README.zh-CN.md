@@ -7,7 +7,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?logo=typescript)](tsconfig.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-`pots-ui` 是面向 [Pots（`pi-durable-bot`）](https://github.com/Crokily/pi-durable-bot) 的 Electron 桌面端多主机多 Bot 可观测性与受限宿主运维控制台。应用以只读方式直连扫描本机 `$POTS_HOME` 与 SSH 远端主机，提供活跃度分级的多主机展开式频道拓扑、主会话深度检视、7 态多级子 Agent 树下钻、7 日 `gw_spans` 服务端分页追踪及 `Models.dev` 等效模型费用分析，并在不修改 Bot 配置文件、不读取密钥明文的前提下提供受限重启能力。
+`pots-ui` 是面向 [Pots（`pi-durable-bot`）](https://github.com/Crokily/pi-durable-bot) 的多主机多 Bot 可观测性与受限宿主运维控制台，同时支持 Electron 桌面端与独立 Node.js / Docker Web 服务端两种形态。应用以只读方式直连扫描本机 `$POTS_HOME` 与 SSH 远端主机，提供活跃度分级的多主机展开式频道拓扑、主会话深度检视、7 态多级子 Agent 树下钻、7 日 `gw_spans` 服务端分页追踪及 `Models.dev` 等效模型费用分析，并在不修改 Bot 配置文件、不读取密钥明文的前提下提供受限重启能力。
 
 ---
 
@@ -74,11 +74,13 @@
 - **本机零原生编译依赖只读 SQLite**：依托 Electron 45 内置 Node.js `>= 24` 标准库 `node:sqlite`（`DatabaseSync`），单次查询均以 `{ readOnly: true, timeout: 3000 }` 打开短生命周期事务快照并在 `finally` 中立即关闭，避免持有 WAL 读帧阻塞 Gateway checkpoint。
 - **零远端插件 SSH 采集协议**：通过 `child_process.spawn` 调用本机 `/usr/bin/ssh` 参数数组（开启 `BatchMode=yes` 并对主机名、用户名、端口与路径执行严格白名单校验，阻断参数注入与路径穿越），通过标准输入向远端 `node >= 24` 传入一次性只读采集脚本（内联共享定价核并注入最新目录快照），不在远端磁盘写入任何插件或临时文件。
 - **双层 `[secret]` 脱敏机制**：严禁打开 `$POTS_HOME/secrets/` 文件；所有跨进程与远端返回载荷均经过键名正则与高熵凭据模式（`sk-*`、`xox*-*`、`ghp_*`、`AIza*`、`Bearer`、PEM 私钥块）掩码，并将本机主目录前缀规范化为 `~`。
-- **Electron 进程强隔离与生产保护锁**：强制开启 `contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`、严格 CSP（渲染进程 `connect-src 'none'`，`Models.dev` 拉取仅在主进程受控执行）与外部导航拦截；在 `POTS_UI_PROTECT_REAL_HOME=1` 或 `POTS_UI_TEST_MODE=1` 下，主进程边界拦截任何针对本机默认 `~/.pots` 的重启请求并返回 `ERR_PROTECTED_PRODUCTION_HOME`。
+- **Electron 桌面端与独立 Web 服务端双运行时**：共享同一纯 Node 核心后端服务（`PotsBackendService`）。桌面端强制 `contextIsolation: true`、`nodeIntegration: false`、`sandbox: true` 与 `connect-src 'none'`；Web 服务端基于 Node `>= 24` 原生 `node:http` + SSE（`GET /api/events`）实现，零额外运行时 npm 依赖，支持可选 `POTS_UI_AUTH_TOKEN` 令牌鉴权（`SHA-256` + `timingSafeEqual`、`HttpOnly; SameSite=Strict` Cookie 或 `Bearer` 请求头）与 `POTS_UI_READ_ONLY=1` 只读锁定；在 `POTS_UI_PROTECT_REAL_HOME=1` 或 `POTS_UI_TEST_MODE=1` 下，硬拦截针对默认 `~/.pots` 的重启操作（`ERR_PROTECTED_PRODUCTION_HOME`）。
+- **非破坏只读 `.ssh` 运行时沙箱**：在 Docker 等以只读方式挂载 `POTS_UI_SSH_DIR` 的场景下，`pots-ui` 将配置与密钥文件以内核态拷贝投影至 `os.tmpdir()` 下进程专属 `0700`/`0600` 临时沙箱，自动注入 `IgnoreUnknown UseKeychain,AddKeysToAgent`、重写宿主机 `.ssh` 路径、维护可写临时 `known_hosts`（默认 `StrictHostKeyChecking=accept-new`），对外展示路径统一折叠为 `~/.ssh/<文件>`，进程退出自动销毁且绝不修改宿主机源目录。
 
 详细设计文档：
 - 产品需求文档：[`docs/prd/pots-ui-prd.md`](docs/prd/pots-ui-prd.md)
 - Electron 技术架构与 IPC 契约文档：[`docs/rfc/pots-ui-electron-rfc.md`](docs/rfc/pots-ui-electron-rfc.md)
+- 启动锁定与独立 Node / Docker 服务端架构文档：[`docs/rfc/pots-ui-server-and-startup-gate-rfc.md`](docs/rfc/pots-ui-server-and-startup-gate-rfc.md)
 
 ---
 
@@ -106,11 +108,14 @@ npm run dev
 ### 构建、测试与打包
 
 ```bash
-# 主进程与渲染进程静态类型检查
+# 主进程、服务端与渲染进程静态类型检查
 npm run typecheck
 
-# 生产构建（编译主进程 ESM、打包沙箱安全 CJS Preload、构建 Vite 渲染产物）
+# 生产构建（编译主进程 ESM、独立服务端 ESM、沙箱安全 CJS Preload、Vite 渲染产物）
 npm run build
+
+# 启动独立 Node HTTP Web 服务端（默认监听 http://127.0.0.1:18148）
+npm run start:server
 
 # 运行自动化集成测试（Vitest + 隔离临时 $POTS_HOME 真实 SQLite 夹具）
 npm run test:integration
@@ -122,17 +127,52 @@ npm run test:e2e
 npm run pack
 ```
 
+### 独立 Node 服务端与 Docker 容器部署
+
+无需桌面环境即可在任意 Linux / macOS 服务器或容器中部署 `pots-ui` Web 控制台：
+
+```bash
+# 使用 Docker Compose 构建并启动（默认只读挂载宿主机 ~/.ssh）
+POTS_UI_AUTH_TOKEN="replace-with-strong-token" docker compose up -d --build
+
+# 可选：启用全局只读锁定模式（禁止配置修改与 Bot / Gateway 重启）
+POTS_UI_AUTH_TOKEN="replace-with-strong-token" POTS_UI_READ_ONLY=1 docker compose up -d
+```
+
+或直接构建并运行多阶段 Docker 镜像：
+
+```bash
+docker build -t pots-ui:latest .
+docker run -d --name pots-ui \
+  --security-opt no-new-privileges:true \
+  -p 18148:18148 \
+  -e POTS_UI_AUTH_TOKEN="replace-with-strong-token" \
+  -e POTS_UI_READ_ONLY=0 \
+  -v "${HOME}/.ssh:/mnt/host-ssh:ro" \
+  -v pots-ui-data:/data/pots-ui \
+  pots-ui:latest
+```
+
+- **宿主机 `.ssh:ro` 只读挂载安全边界**：宿主机 `.ssh` 目录以只读卷挂载至 `/mnt/host-ssh:ro`。`pots-ui` 不会修改源目录权限或文件，也不会将私钥写入 `/data/pots-ui` 持久化卷；仅在 `/tmp` 创建进程专属 `0700`/`0600` 运行时沙箱并在退出时自动清理。
+- **健康检查**：`GET /api/health` 返回 `{ "ok": true, "status": "healthy", "authRequired": ..., "readOnly": ... }`，不包含主机名或本地路径信息。
+
 ### 常用环境变量
 
-| 环境变量 | 说明 |
-| :--- | :--- |
-| `POTS_UI_LOCAL_HOMES` | 覆盖本机扫描的 `$POTS_HOME` 目录列表（支持 JSON 数组或路径分隔符） |
-| `POTS_UI_USER_DATA_DIR` | 覆盖配置与定价缓存目录（`pots-ui-config.json`、`ssh-hosts.json`、`models-dev-cache.json`） |
-| `POTS_UI_SSH_CONFIG_PATH` | 覆盖 OpenSSH 配置文件路径（默认 `~/.ssh/config`） |
-| `POTS_UI_PROTECT_REAL_HOME` | 设为 `1` 时在主进程拦截针对默认本机 `~/.pots` 的重启操作 |
-| `POTS_UI_MODELS_DEV_URL` | 覆盖 `Models.dev` v1 定价目录请求地址（默认 `https://models.dev/api.json`） |
-| `POTS_UI_MODELS_DEV_V2_URL` | 覆盖 `Models.dev` v2 决策分类器定价目录地址 |
-| `POTS_UI_DISABLE_REMOTE_PRICING` | 设为 `1` 时禁用外网 `Models.dev` 同步，仅使用本地缓存与内置离线兜底单价表 |
+| 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `POTS_UI_HOST` | `127.0.0.1`（容器 `0.0.0.0`） | HTTP 服务端绑定监听地址 |
+| `POTS_UI_PORT` / `PORT` | `18148` | HTTP 服务端监听端口（`POTS_UI_PORT` 优先于 `PORT`） |
+| `POTS_UI_AUTH_TOKEN` | 未设置 | 设置非空字符串后开启 Web 登录门禁与全量 `/api/*` 鉴权（Cookie 或 `Bearer`） |
+| `POTS_UI_READ_ONLY` | `0` | 设为 `1` 时禁止配置修改、SSH 主机增删/测试及 Bot / Gateway 重启（`403 ERR_READ_ONLY`） |
+| `POTS_UI_LOCAL_HOMES` | 未设置（回退 `$POTS_HOME` 或 `~/.pots`） | 覆盖本机扫描的 `$POTS_HOME` 目录列表（支持 JSON 数组或路径分隔符） |
+| `POTS_UI_USER_DATA_DIR` | Electron `userData` / `~/.pots-ui-server` / `/data/pots-ui` | 覆盖配置与定价缓存目录 |
+| `POTS_UI_SSH_DIR` | 未设置（回退 `~/.ssh`） | 外部挂载 `.ssh` 目录路径（容器默认 `/mnt/host-ssh`），自动启用只读沙箱 |
+| `POTS_UI_SSH_CONFIG_PATH` | `<sshDir>/config` | 覆盖 OpenSSH 配置文件路径 |
+| `POTS_UI_SSH_STRICT_HOST_KEY_CHECKING` | `accept-new` | OpenSSH `StrictHostKeyChecking` 策略（`accept-new` / `yes` / `no`） |
+| `POTS_UI_PROTECT_REAL_HOME` | `0` | 设为 `1` 时拦截针对默认本机 `~/.pots` 的重启操作 |
+| `POTS_UI_MODELS_DEV_URL` | `https://models.dev/api.json` | 覆盖 `Models.dev` v1 定价目录请求地址 |
+| `POTS_UI_MODELS_DEV_V2_URL` | 内置默认地址 | 覆盖 `Models.dev` v2 决策分类器定价目录地址 |
+| `POTS_UI_DISABLE_REMOTE_PRICING` | `0` | 设为 `1` 时禁用外网 `Models.dev` 同步，仅使用本地缓存与内置离线兜底单价表 |
 
 ---
 
