@@ -3,7 +3,7 @@
 ## 1. 背景、目标与关键架构决策
 
 ### 1.1 设计范围与权限边界
-本文档对齐 [pots-ui 产品需求文档](../prd/pots-ui-prd.md)、`pi-durable-bot` 真实运行时源码、`bot.sqlite` 存储结构以及 `Models.dev` 目录协议，冻结 `pots-ui` Electron 桌面应用的工程目录、共享类型、IPC 通信契约、模型定价引擎、`gw_spans` 服务端分页协议、子 Agent 真实状态机、拓扑连线活跃度视觉与防遮挡算法、零插件 SSH 采集、受限宿主运维机制及开源防泄漏门禁。
+本文档对齐 [pots-ui 产品需求文档](../prd/pots-ui-prd.md)、`pi-durable-bot` 真实运行时源码、`bot.sqlite` 存储结构以及 `Models.dev` 目录协议，冻结 `pots-ui` Electron 桌面应用的工程目录、共享类型、IPC 通信契约、模型定价引擎、`gw_spans` 服务端分页协议、子 Agent 真实状态机、窗口活跃度三态联动与空闲 CPU 治理架构、拓扑连线活跃度视觉与防遮挡算法、零插件 SSH `stdin` 压缩传输与主机采集状态区分协议、受限宿主运维机制及开源防泄漏门禁。
 
 系统严格执行以下四项安全与权限边界：
 1. **只读观测主边界**：仅以只读方式访问 `control.sock`（`GET /status`、`GET /context`、`GET /children`）、`bot.sqlite` 及 Bot 配置文件（`bot.json`、`bot.json.error`、`AGENTS.md`、`responsibilities.md`、`notes.md`、`memory/MEMORY.md`、`memory/*.md`、`$POTS_HOME/settings.json`、`$POTS_HOME/memory/MEMORY.md`）。不提供创建或删除 Bot、编辑配置与记忆、发送聊天消息、增删定时器或例程的接口。
@@ -19,7 +19,9 @@
 | 数据源架构与开源截图生成 | 在渲染层保留硬编码演示模式（`MockPotsHostAdapter` + `src/renderer/data/*`）并提供模式切换开关 | 彻底移除渲染层演示模式与全部硬编码模拟数据，前端统一收敛至唯一 IPC 适配器；测试与公开脱敏截图统一由 `tests/fixtures/` 构建真实临时 SQLite 夹具经正式主进程链路驱动渲染 | 消除数千行硬编码假数据与真实采集逻辑之间的行为漂移，精简顶栏与主机管理交互心智，保证公开截图 100% 反映真实采集与渲染管线 |
 | 多渠道与订阅模型费用计算 | 仅读取 `pi_entries` / `gw_spans` 原生 `usage.cost.total`，缺失时显示 `$0.00` | 原生 `cost.total > 0` 优先保留；原生为 `0` 时经确定性前缀归一化匹配主进程异步缓存的 `Models.dev` 原厂单价表（24h TTL）及内置离线兜底单价表，并通过 stdin 载荷将最新价格快照同步注入 SSH 远端采集器 | `agy/*` 等订阅通道原生美元账单恒为 `0`；异步缓存加内置兜底实现启动零网络阻塞、离线确定性可用及本机与 SSH 跨机计费口径一致 |
 | 7 日 `gw_spans` 执行追踪加载 | 在 `getBotDetail` 中一次性全量返回或硬编码截断前 60 条 Trace | 新增 `getBotTracePage` 服务端两阶段分页契约（先按 `trace_id` 聚合过滤与分页 `LIMIT 20 OFFSET ?`，再仅拉取当页 `trace_id` 的完整 Span 树），支持原因/错误/关键词过滤及 `focusTraceId` 跨页一次性定位 | 高频运行 Bot 近 7 日可累积 300~500+ 条 Trace 与数千个 Span；两阶段分页既保留 100% 7 日历史可检索性，又将单次渲染控制在 20 条以内 |
-| 拓扑连线视觉语义与时间标签 | 以实线表示外部频道、虚线表示跨 Bot `@mention`，仅悬停时显示指标 | 正交解耦「时间活跃度 4 档（`<=1h` 实线流光 / `1~24h` 静态实线 / `>24h` 虚线 / 无消息极淡点虚线）」与「途径类型（色系 + 方向箭头 + `@`/`wake` 胶囊徽标）」，并在空白走廊执行确定性防碰撞时间胶囊排布 | 消除「24 小时内高频活跃 `@mention` 因虚线样式显得沉寂」的视觉歧义，用户首屏即可直接读取整网通信时效与拓扑热点 |
+| 拓扑连线视觉语义与时间标签 | 以实线表示外部频道、虚线表示跨 Bot `@mention`，仅悬停时显示指标 | 正交解耦「时间活跃度 4 档（`<=1h` 加粗实线配有限入场脉冲与悬停按需流光 / `1~24h` 静态实线 / `>24h` 虚线 / 无消息极淡点虚线）」与「途径类型（色系 + 方向箭头 + `@`/`wake` 胶囊徽标）」，并在空白走廊执行确定性防碰撞时间胶囊排布 | 消除「24 小时内高频活跃 `@mention` 因虚线样式显得沉寂」的视觉歧义，用户首屏即可直接读取整网通信时效与拓扑热点 |
+| 空闲 CPU 治理与窗口生命周期门控 | 拓扑活跃连线与运行态节点维持 60fps 常驻无限 CSS 动画，仅依赖渲染层 `document.visibilityState` 控制固定 5s 全量轮询 | 主进程同步 `BrowserWindow` 三态活跃度（`active` / `unfocused` / `hidden`）；前端实施分级轮询（`5s` / `30s` / 暂停 + 切回 `active` 即时刷新）与按视图裁剪 IPC 扇出；主进程执行 Singleflight 合并与文件 `mtime` 缓存；动效改为有限入场静息 + 悬停按需激活，非 `active` 态全局 `animation-play-state: paused` | SVG 非合成属性 `stroke-dashoffset` 无限动画与多节点呼吸动画在空闲期持续触发主线程样式重算、光栅化与 GPU 合成，且窗口失焦退居后台时 `visibilityState` 仍为 `visible`；三态门控与静息动效在保留交互流向反馈的同时满足前台空闲 CPU `< 5%`、后台 CPU `< 1%` 指标 |
+| SSH 远端大载荷传输与采集状态建模 | 将请求与动态定价表经远端 `sh` 环境变量导出，采集失败时回退构造 `gateway.running = false` 与空 Bot 列表并写入缓存 | 将 `{ modules, request }` 合并经 `gzip + Base64` 通过 `stdin` heredoc 传入远端 `node -e` 并挂载至 `globalThis.__POTS_UI_REMOTE_REQUEST__`（0 字节 payload 环境变量），远端按优先级探测并实测校验 Node 主版本 `>= 24`；在 `Host` 引入 `collectionStatus`（`'ok' \| 'degraded' \| 'error'`）与结构化脱敏 `collectionError`，仅缓存 `'ok'` 快照 | 注入完整 `Models.dev` 动态定价目录后单次请求超过 370 KB，经环境变量传输会触发 Linux 内核 `MAX_ARG_STRLEN`（128 KB）上限导致 `execve` `E2BIG`（退出码 `126`）；结构化三态模型严格区分「采集失败（状态未知）」「同步异常（降级展示上次成功快照）」与「已连通且 Gateway 确实停机」 |
 
 ---
 
@@ -52,11 +54,12 @@ pots-ui/
 │   ├── shared/
 │   │   ├── types/
 │   │   │   └── pots.ts                     # 前后端唯一共享领域模型与契约类型
-│   │   ├── ipcChannels.ts                  # IPC 通道名常量与错误码定义
+│   │   ├── ipcChannels.ts                  # 21 个 IPC 通道名常量与 13 个结构化错误码定义
 │   │   ├── modelPricing.ts                 # 纯函数模型前缀归一化、内置离线兜底单价表与分项/阶梯计费器
 │   │   └── redact.ts                       # 纯函数密钥掩码与路径脱敏规范化工具
 │   ├── main/
-│   │   ├── index.ts                        # Electron 生命周期、BrowserWindow 创建、CSP 与导航锁
+│   │   ├── index.ts                        # Electron 生命周期、BrowserWindow 创建、三态活跃度广播、CSP 与导航锁
+│   │   ├── windowActivity.ts               # 纯函数窗口三态活跃度推导模块（可内聚于 index.ts 或独立导出供集成测试调用）
 │   │   ├── runtimeConfig.ts                # userData 配置读写与 POTS_UI_* 环境变量解析（无 mode 字段）
 │   │   ├── safetyGuard.ts                  # 生产 ~/.pots 硬保护锁与路径边界校验
 │   │   ├── ipcHandlers.ts                  # PotsBackendService 与 ipcMain.handle 注册
@@ -128,8 +131,8 @@ pots-ui/
 | `src/renderer/utils/format.ts` | 逻辑清理 | 删除 `BASE_NOW_MS` 与 `resolveReferenceNowMs`，相对时间统一使用实时时钟 `Date.now()` |
 | `src/renderer/components/layout/TopBar.tsx` | UI 清理 | 移除顶栏「真实数据 / 演示模式 (Demo)」切换按钮及相关 Props（`dataSourceMode`、`canSwitchToReal`、`onSwitchDataSourceMode`） |
 | `src/renderer/components/modals/HostManagerModal.tsx` | UI 清理 | 移除弹窗顶部「数据源模式切换」分段按钮组，仅保留「本地 `$POTS_HOME` 扫描路径管理」 |
-| `src/renderer/components/topology/EmptyClusterGuide.tsx` | UI 重构 | 移除 `onEnterDemoMode` 按钮与演示文案，升级为第 7.3 节规定的正式版首次接入向导 |
-| `src/renderer/App.tsx`、`BotDetailWorkspace.tsx`、`LiveSessionTab.tsx` | 状态清理 | 移除 `currentDataSourceMode`、`handleSwitchDataSourceMode` 及向下透传的 `dataSourceMode` Props；窗口可见时默认执行后台定时轮询 |
+| `src/renderer/components/topology/EmptyClusterGuide.tsx` | UI 重构 | 移除 `onEnterDemoMode` 按钮与演示文案，升级为第 8.3 节规定的正式版首次接入向导 |
+| `src/renderer/App.tsx`、`BotDetailWorkspace.tsx`、`LiveSessionTab.tsx` | 状态清理 | 移除 `currentDataSourceMode`、`handleSwitchDataSourceMode` 及向下透传的 `dataSourceMode` Props；结合窗口三态活跃度（`active` / `unfocused` / `hidden`）执行分级定时轮询与切回前台即时刷新 |
 | `README.md` & `README.zh-CN.md` | 文档清理 | 移除 `POTS_UI_MODE` 环境变量行与所有 `Demo Mode` 特性/排障描述，更新 `Models.dev` 定价缓存环境变量说明 |
 
 ### 2.4 构建打包与 Electron 进程隔离配置
@@ -167,7 +170,9 @@ export const POTS_IPC_CHANNELS = {
   SSH_REMOVE_HOST: 'pots:ssh:remove-host',
   OPS_RESTART_BOT: 'pots:ops:restart-bot',
   OPS_RESTART_GATEWAY: 'pots:ops:restart-gateway',
+  WINDOW_GET_ACTIVITY: 'pots:window:get-activity',
   EVENT_CLUSTER_UPDATED: 'pots:event:cluster-updated',
+  EVENT_WINDOW_ACTIVITY: 'pots:event:window-activity',
 } as const;
 
 export type PotsIpcChannel = (typeof POTS_IPC_CHANNELS)[keyof typeof POTS_IPC_CHANNELS];
@@ -181,16 +186,47 @@ export type PotsIpcErrorCode =
   | 'ERR_SSH_AUTH'
   | 'ERR_SSH_TIMEOUT'
   | 'ERR_SSH_REMOTE_NODE'
+  | 'ERR_SSH_EXEC'
+  | 'ERR_POTS_HOME_MISSING'
   | 'ERR_GATEWAY_NOT_RUNNING'
   | 'ERR_OPS_TIMEOUT'
   | 'ERR_PROTECTED_PRODUCTION_HOME';
 ```
+
+运行时 `IPC_ERROR_CODE_SET` 同步收录上述全部 13 个错误码。主机与远端采集相关错误码的分类边界冻结如下：
+
+| 错误码 | 触发条件与分类边界 |
+| :--- | :--- |
+| `ERR_SSH_TIMEOUT` | `/usr/bin/ssh` 握手或远端采集脚本执行超过超时阈值（默认总超时 `15000ms`，TCP 连接超时 `ConnectTimeout=6`） |
+| `ERR_SSH_AUTH` | `ssh` 进程以退出码 `255` 终止，或 `stderr` 包含连接与认证失败特征（`Permission denied`、`Host key verification failed`、`Connection refused`、`Could not resolve`、`No route to host`） |
+| `ERR_SSH_REMOTE_NODE` | 已进入远端 Shell 会话，但候选路径均未找到可执行 `node`，或检测到的全部候选 `node` 主版本号 `< 24`（缺失内置 `node:sqlite`） |
+| `ERR_SSH_EXEC` | 已通过 SSH 连接认证，但远端命令以非 `0` 退出码终止（如 Shell 执行错误、系统权限受限）或标准输出无法解析为合法 Worker JSON 信封 |
+| `ERR_POTS_HOME_MISSING` | 本机配置路径或 SSH 远端目标主机上的 `$POTS_HOME` 目录不存在 |
 
 ### 3.2 共享领域类型变更与新增规范（`src/shared/types/pots.ts`）
 
 在保留既有全部基础接口的前提下，冻结以下新增与修订类型声明：
 
 ```typescript
+export type WindowActivityState = 'active' | 'unfocused' | 'hidden';
+
+export interface WindowActivitySnapshot {
+  readonly state: WindowActivityState;
+  readonly isVisible: boolean;
+  readonly isMinimized: boolean;
+  readonly isFocused: boolean;
+  readonly updatedAt: number;
+}
+
+export type HostCollectionStatus = 'ok' | 'degraded' | 'error';
+
+export interface HostCollectionError {
+  readonly code: PotsIpcErrorCode;
+  readonly summary: string;
+  readonly detail?: string;
+  readonly at: number;
+}
+
 export type CostSource = 'native' | 'models_dev' | 'fallback' | 'local_free' | 'unknown';
 
 export type ModelBillingKind = 'subscription' | 'api-key' | 'local';
@@ -278,17 +314,26 @@ export interface TracePageResult {
 ```
 
 既有接口的精确字段扩展如下：
-1. `Bot.tokenSummary24h`：新增可选字段 `readonly costSource?: CostSource;`。
-2. `LiveSession.promptCachePageStats`：新增可选字段 `readonly costSource?: CostSource;`。
-3. `EntryTokenUsageDetail`：新增可选字段 `readonly costSource?: CostSource;`。
-4. `ConversationPageMeta`：新增可选字段 `readonly costSource?: CostSource;`。
-5. `SubagentTokenUsageSummary`：新增可选字段 `readonly costSource?: CostSource;`。
-6. `SubagentTaskNode`：新增必填字段 `readonly lastActivityAt: number;`（Unix ms，取 `stoppedAt ?? endedAt ?? 最新会话/任务活动时间戳 ?? startedAt`）。
-7. `SpanTrace`：新增可选字段 `readonly costSource?: CostSource;`。
-8. `ModelTokenDistribution`：`billingKind` 类型为 `ModelBillingKind`（`'subscription' | 'api-key' | 'local'`），新增可选字段 `readonly costSource?: CostSource;`。
-9. `TokenUsageMetric`：新增可选字段 `readonly byBot?: Readonly<Record<string, TokenUsageMetric>>;`（在 `getGlobalTokensMetric()` 返回值中填充各 `bot.id` 对应的真实 SQLite 分桶与按模型统计，供前端全局看板按主机、按模型筛选及明细表直接消费）。
-10. `InterBotMessage`：新增可选字段 `readonly traceOwnerBotId?: string;`（记录产出 `traceId` 的目标 Bot ID，支持跨 Bot 消息一键跳转至对应 Bot 的 `gw_spans` 分页）。
-11. `BotDetailBundle`：新增必填字段 `readonly traceSummary: TraceSummary;`；原有 `readonly traces: readonly SpanTrace[];` 固定返回默认第 1 页（前 `20` 条）Trace，消除首开闪烁并避免数百条记录全量传输。
+1. `Host`：新增可选只读字段 `readonly collectionStatus?: HostCollectionStatus;` 与 `readonly collectionError?: HostCollectionError;`（`detail` 经 `redactText` 脱敏并截断至 `<= 200` 字符）。主机采集状态与 Gateway 运行态的正交语义矩阵冻结如下：
+
+| 状态组合条件 | 产生条件与缓存写入策略 | Gateway 与 Bot 数据语义 | 前端渲染行为 |
+| :--- | :--- | :--- | :--- |
+| `collectionStatus === 'ok'` 且 `gateway.running === true` | 本机或 SSH 远端 `$POTS_HOME` 存在且只读采集成功，无 `collectionError`；SSH 主机更新 `sshSnapshotCache` 成功快照 | Gateway 进程在线存活，`bots` 为当次真实扫描结果 | 渲染绿点 `Gateway 运行中 · PID <pid>` 与真实 `${botCount} Bots` |
+| `collectionStatus === 'ok'` 且 `gateway.running === false` | 本机或 SSH 远端已连通且 `$POTS_HOME` 存在，无 `collectionError`；成功扫描 `bots/` 并更新 `sshSnapshotCache` | 已确认目标 `$POTS_HOME` 无存活 Gateway 进程，`bots` 为离线静态扫描结果 | 渲染确实停机态 `Gateway 未运行 · ${botCount} Bots`，允许执行受限 Gateway 重启 |
+| `collectionStatus === 'degraded'` 且存在 `collectionError` | 本次 SSH 采集失败，但存在上一次 `collectionStatus === 'ok'` 的成功快照缓存；保留上次成功缓存不覆盖 | 保留上次成功快照的 `gateway` 与 `bots`（更新 `lastScanAt` 与 `latencyMs`），`collectionError` 记录当次失败原因 | 保留既有主机与 Bot 拓扑节点，叠加黄色 `同步异常（缓存）` 提示与脱敏错误详情 |
+| `collectionStatus === 'error'` | 本次采集失败（SSH 错误或本机/远端 `$POTS_HOME` 缺失）且无历史成功缓存；禁止写入 `sshSnapshotCache` | Gateway 真实运行状态与远端 Bot 数量均处于未知态（占位值 `gateway.running: false`、`bots: []` 仅作结构填充） | 渲染红色错误态 `采集失败 · ${collectionError.summary}`，隐藏 `0 Bots` 误导计数（显示 `状态未知` 或省略），并对 `重启 Gateway` 提供不可达提示或禁用说明 |
+
+2. `Bot.tokenSummary24h`：新增可选字段 `readonly costSource?: CostSource;`。
+3. `LiveSession.promptCachePageStats`：新增可选字段 `readonly costSource?: CostSource;`。
+4. `EntryTokenUsageDetail`：新增可选字段 `readonly costSource?: CostSource;`。
+5. `ConversationPageMeta`：新增可选字段 `readonly costSource?: CostSource;`。
+6. `SubagentTokenUsageSummary`：新增可选字段 `readonly costSource?: CostSource;`。
+7. `SubagentTaskNode`：新增必填字段 `readonly lastActivityAt: number;`（Unix ms，取 `stoppedAt ?? endedAt ?? 最新会话/任务活动时间戳 ?? startedAt`）。
+8. `SpanTrace`：新增可选字段 `readonly costSource?: CostSource;`。
+9. `ModelTokenDistribution`：`billingKind` 类型为 `ModelBillingKind`（`'subscription' | 'api-key' | 'local'`），新增可选字段 `readonly costSource?: CostSource;`。
+10. `TokenUsageMetric`：新增可选字段 `readonly byBot?: Readonly<Record<string, TokenUsageMetric>>;`（在 `getGlobalTokensMetric()` 返回值中填充各 `bot.id` 对应的真实 SQLite 分桶与按模型统计，供前端全局看板按主机、按模型筛选及明细表直接消费）。
+11. `InterBotMessage`：新增可选字段 `readonly traceOwnerBotId?: string;`（记录产出 `traceId` 的目标 Bot ID，支持跨 Bot 消息一键跳转至对应 Bot 的 `gw_spans` 分页）。
+12. `BotDetailBundle`：新增必填字段 `readonly traceSummary: TraceSummary;`；原有 `readonly traces: readonly SpanTrace[];` 固定返回默认第 1 页（前 `20` 条）Trace，消除首开闪烁并避免数百条记录全量传输。
 
 ### 3.3 冻结 `PotsHostAdapter` 与 `Window['potsApi']` 接口定义
 
@@ -329,6 +374,8 @@ export interface PotsHostAdapter {
     readonly updatedBots: readonly Bot[];
   }>;
   onClusterUpdated?(listener: (event: ClusterUpdatedEvent) => void): () => void;
+  getWindowActivity?(): Promise<WindowActivitySnapshot>;
+  onWindowActivityChanged?(listener: (snapshot: WindowActivitySnapshot) => void): () => void;
 }
 
 declare global {
@@ -337,6 +384,8 @@ declare global {
   }
 }
 ```
+
+`src/preload/index.ts` 通过 `ipcRenderer.invoke(POTS_IPC_CHANNELS.WINDOW_GET_ACTIVITY)` 暴露 `getWindowActivity`，通过订阅 `POTS_IPC_CHANNELS.EVENT_WINDOW_ACTIVITY` 暴露 `onWindowActivityChanged(listener)` 并返回退订清理函数；`IpcPotsHostAdapter` 透传该对接口，并在未注入可选方法的测试桩场景下回退至基于 `document.visibilityState` 与 `document.hasFocus()` 的浏览器端状态推导。
 
 ---
 
@@ -618,54 +667,134 @@ export interface TokenCostCalcResult {
 
 ---
 
-## 6. 零远端插件 SSH 同构协议扩展
+## 6. 零远端插件 SSH 无环境变量传输、Node 探测与主机采集容错协议
 
-`sshRemoteWorker.ts` 与 `sshCollector.ts` 在保持 `/usr/bin/ssh` 参数数组白名单校验、`BatchMode=yes` 与零远端磁盘落盘安全边界不变的前提下，完成两项同构扩展：
+`sshRemoteWorker.ts` 与 `sshCollector.ts` 在保持 `/usr/bin/ssh` 参数数组白名单校验、`BatchMode=yes` 与零远端磁盘落盘安全边界不变的前提下，冻结以下传输、探测与容错契约：
 
-1. **内联共享定价模块与动态目录注入**：
-   - `COMPILED_WORKER_FILES` 列表设为 `['shared/redact.js', 'shared/modelPricing.js', 'main/collectors/sqliteReader.js', 'main/collectors/localCollector.js']`；
-   - 所有携带 SQLite 解析的 `RemoteWorkerRequest`（`snapshot`、`bot-detail`、`conversation-page`、`trace-page`、`subagent-tree`、`subagent-session`）支持可选字段 `readonly pricingOverrides?: Readonly<Record<string, ModelPriceEntry>>`；主进程 `sshCollector` 自动注入 `modelPricingService.getDynamicCatalogSnapshot()`，保证 SSH 远端主机无需访问外网即可使用与本机完全一致的最新 `Models.dev` 单价。
-2. **新增远端 `trace-page` 操作**：
-   - `RemoteWorkerRequest` 联合类型新增：
-     ```typescript
-     | {
-         readonly op: 'trace-page';
-         readonly potsHome: string;
-         readonly hostId: string;
-         readonly folderId: string;
-         readonly botId: string;
-         readonly query?: TracePageQuery;
-         readonly now?: number;
-         readonly pricingOverrides?: Readonly<Record<string, ModelPriceEntry>>;
-       }
-     ```
-   - `sshCollector.ts` 新增 `collectSshBotTracePage(...)`，`PotsBackendService.getBotTracePage(botId, query)` 根据 `botId` 所属主机连接模式透明路由至本机 `sqliteReader` 或 `collectSshBotTracePage`。
+### 6.1 `{ modules, request }` `stdin` Gzip 无环境变量传输协议
+1. **设计动因**：Linux 内核对 `execve()` 单条参数及单条环境变量施加 `MAX_ARG_STRLEN = 131,072` 字节（128 KB）硬上限。主进程同步 `Models.dev` 动态定价目录（`1,800+` 模型条目，未压缩 JSON 超过 `370 KB`，Base64 超过 `495 KB`）后，若通过远端 `sh` 环境变量导出请求载荷，远端脚本执行任意外部子进程即触发 `E2BIG`（退出码 `126`）。
+2. **零环境变量载荷封装**：
+   - 移除 `export POTS_UI_REMOTE_PAYLOAD_B64=...` 环境变量导出逻辑，远端环境变量载荷占用严格为 **0 字节**；
+   - 主进程将内联虚拟模块字典 `modules`（含 `COMPILED_WORKER_FILES`：`'shared/redact.js'`、`'shared/modelPricing.js'`、`'main/collectors/sqliteReader.js'`、`'main/collectors/localCollector.js'`）与当次 `RemoteWorkerRequest` 合并为单一 JSON 对象 `{ modules, request }`，经 `zlib.gzipSync` 压缩并编码为 Base64 文本；
+   - 远端 `sh -s` 引导脚本在定位到合格 `node` 可执行文件后，通过 `stdin` heredoc 将压缩 Base64 数据直接写入远端 `"$NODE_BIN" -e "$REMOTE_NODE_BOOTSTRAP_JS"` 标准输入（若未定位到合格 `node`，脚本直接输出结构化 JSON 错误信封并退出，不将 heredoc 内容作为 Shell 命令执行）；
+   - `REMOTE_NODE_BOOTSTRAP_JS` 从 `process.stdin` 读取并执行 `zlib.gunzipSync`，解出 `{ modules, request }`，将 `request` 挂载至 `globalThis.__POTS_UI_REMOTE_REQUEST__`（不写入 `process.env`），再经 `pots-mem://` 内存模块加载器启动 `sshRemoteWorker`。`sshRemoteWorker.ts` 的 `readRequestPayload()` 优先读取 `globalThis.__POTS_UI_REMOTE_REQUEST__`（仅保留环境变量读取兜底以兼容离线测试脚本直接调用）。
+3. **全操作同构覆盖**：
+   - 该传输通道统一覆盖全部 10 个远端操作：`probe`、`snapshot`、`bot-detail`、`conversation-page`、`trace-page`、`subagent-tree`、`subagent-session`、`tokens`、`restart-bot`、`restart-gateway`；
+   - 所有涉及 SQLite Token 与费用计算的 7 个只读操作（`snapshot`、`bot-detail`、`conversation-page`、`trace-page`、`subagent-tree`、`subagent-session`、`tokens`）均支持可选字段 `readonly pricingOverrides?: Readonly<Record<string, ModelPriceEntry>>`，由主进程自动注入 `modelPricingService.getDynamicCatalogSnapshot()`。
+
+### 6.2 远端 Node.js `>= 24` 版本校验探测顺序
+非交互式 `sh -s` 会话的默认 `PATH` 可能指向系统旧版 Node（缺失 `node:sqlite`）。远端引导脚本按以下优先级依次探测候选可执行文件，并对**每个存在的候选文件实际校验主版本号 `>= 24`**（首个满足主版本 `>= 24` 的候选即选中，不因排在前面的低版本可执行文件提前终止探测）：
+1. 从 `"$POTS_HOME_EXPANDED/bin/pots"` 包装脚本提取的 `node` 可执行文件路径；
+2. 当前 `PATH` 中的 `command -v node`；
+3. `/opt/homebrew/bin/node`；
+4. `/usr/local/bin/node`；
+5. `$HOME/.nvm/versions/node/*/bin/node`（按版本号倒序排列，优先尝试高版本）；
+6. `$HOME/.fnm/aliases/default/bin/node`；
+7. `$HOME/.volta/bin/node`；
+8. `$HOME/.local/bin/node`。
+
+若检测到可执行 `node` 但最高主版本 `< 24`，远端引导脚本输出包含最高检测版本号的结构化错误信封 `{ ok: false, code: 'ERR_SSH_REMOTE_NODE', error: ... }`；若全部候选路径均不存在可执行 `node`，输出 `{ ok: false, code: 'ERR_SSH_REMOTE_NODE', error: ... }` 未找到提示。
+
+### 6.3 SSH 参数隔离、超时基线、飞行中去重与状态机分类
+1. **SSH 客户端参数隔离与超时**：
+   - `buildSshArgs` 在 `-o BatchMode=yes`、`-o ConnectTimeout=6`、`-o ServerAliveInterval=5`、`-o ServerAliveCountMax=2` 基础上，显式追加 `-o ControlMaster=no -o ControlPath=none`，隔离宿主机用户全局 `~/.ssh/config` 中 `ControlMaster auto` 产生的控制套接字并发冲突（零修改用户 `~/.ssh/config`）；
+   - `DEFAULT_SSH_TIMEOUT_MS` 设为 `15_000`（15 秒），适应跨广域网或虚拟组网的高延迟完整快照采集，同时依赖 `ConnectTimeout=6` 快速识别不可达网络。
+2. **错误分类器 `classifySshFailure(outcome, envelope)`**：
+   - `outcome.timedOut === true` -> `ERR_SSH_TIMEOUT`；
+   - `envelope?.code` 已存在 -> 原样透传（如 `ERR_SSH_REMOTE_NODE`、`ERR_POTS_HOME_MISSING`）；
+   - `outcome.exitCode === 255` 或 `stderr` 命中 `Permission denied` / `Host key verification failed` / `Connection refused` / `Could not resolve` / `No route to host` -> `ERR_SSH_AUTH`；
+   - 其余非 `0` 退出码或非合法 JSON 标准输出 -> `ERR_SSH_EXEC`（`detail` 经 `redactText` 脱敏并截断至 `<= 200` 字符）。
+3. **快照缓存防污染与同主机并发保护**：
+   - `collectSshHostSnapshot`：当远端 `$POTS_HOME` 不存在时返回 `collectionStatus: 'error'` 与 `ERR_POTS_HOME_MISSING`；当采集成功且 `$POTS_HOME` 存在时返回 `collectionStatus: 'ok'`（无 `collectionError`）；当采集失败且传入了上一次成功快照缓存时返回 `collectionStatus: 'degraded'` + `collectionError` 并保留上次成功快照的 `gateway` 与 `bots`（更新 `lastScanAt` 与 `latencyMs`）；当采集失败且无成功缓存时返回 `collectionStatus: 'error'` + `collectionError` + `reachability: 'offline'` + `bots: []`；
+   - `PotsBackendService` 仅当 `result.host.collectionStatus === 'ok'` 时写入 `this.sshSnapshotCache`，禁止将失败占位对象写入缓存；同时按主机 `record.id` 执行飞行中快照采集去重（In-flight Deduplication），防止轮询间隔小于跨网段采集耗时时引发同主机并发 `/usr/bin/ssh` 进程堆积；
+   - `localCollector.ts` 保持对称状态语义：本机目标 `$POTS_HOME` 存在时标记 `collectionStatus: 'ok'`，目录不存在时标记 `collectionStatus: 'error'` 并附 `ERR_POTS_HOME_MISSING`。
+
+### 6.4 远端 `trace-page` 同构分页操作
+- `RemoteWorkerRequest` 联合类型包含 `trace-page` 操作：
+  ```typescript
+  | {
+      readonly op: 'trace-page';
+      readonly potsHome: string;
+      readonly hostId: string;
+      readonly folderId: string;
+      readonly botId: string;
+      readonly query?: TracePageQuery;
+      readonly now?: number;
+      readonly pricingOverrides?: Readonly<Record<string, ModelPriceEntry>>;
+    }
+  ```
+- `sshCollector.ts` 提供 `collectSshBotTracePage(...)`，`PotsBackendService.getBotTracePage(botId, query)` 按 `botId` 所属主机连接模式透明路由至本机 `sqliteReader` 或 `collectSshBotTracePage`。
 
 ---
 
-## 7. 前端视觉重构与交互规范
+## 7. 窗口活跃度三态联动与空闲 CPU 治理架构
 
-### 7.1 拓扑连线双维正交编码与双层流光实现（`TopologyEdgeComponent.tsx` & `index.css`）
+### 7.1 主进程 `BrowserWindow` 三态推导与事件去重广播（`src/main/index.ts` / `windowActivity.ts`）
+1. **三态纯函数推导 `computeWindowActivity`**：
+   - 当窗口未创建、`isDestroyed === true`、`appHidden === true`、`!isVisible` 或 `isMinimized === true` 时，`state = 'hidden'`；
+   - 当窗口可见且未最小化、但 `!isFocused`（如用户切换至其他桌面应用使窗口退居后台）时，`state = 'unfocused'`；
+   - 当窗口可见、未最小化且 `isFocused === true` 时，`state = 'active'`。
+2. **生命周期监听与去重广播**：
+   - 主进程注册 `ipcMain.handle(POTS_IPC_CHANNELS.WINDOW_GET_ACTIVITY, ...)` 返回当前 `WindowActivitySnapshot`；
+   - 在主 `BrowserWindow` 监听 `show`、`hide`、`minimize`、`restore`、`focus`、`blur`，并在 `app` 监听 `hide`、`show`、`browser-window-blur`、`browser-window-focus`；仅当 `state` 或核心可见/最小化/焦点布尔位发生实际变化时，向渲染层去重发送 `POTS_IPC_CHANNELS.EVENT_WINDOW_ACTIVITY`。
+
+### 7.2 主进程集群刷新 Singleflight 与文件 `mtime` 缓存（`src/main/ipcHandlers.ts`）
+1. **集群刷新 Singleflight 并发合并**：`PotsBackendService.refreshClusterState()` 维护飞行中 Promise 引用；并发到达的刷新调用复用同一飞行中采集任务，完成后在 `finally` 中释放。当执行 `scanLocalPots`、`addSshHost`、`removeSshHost`、`restartBot`、`restartHostGateway` 或更新运行时配置导致拓扑变更时，主动失效旧缓存并触发新一轮采集。
+2. **本地 30 天 Token 统计 `mtime` 快照缓存**：按本地 `botId` 缓存 `collectLocalBotTokensMetric` 计算结果，复合缓存键为 `(sqliteMtimeMs, walMtimeMs, shmMtimeMs, hourBucket, pricingCatalogRef)`；在 SQLite 主库及 `-wal`/`-shm` 文件修改时间未变、未跨整点小时且动态定价目录引用未更新时直接返回内存缓存，消除空闲期每轮重复全表解析 30 天 `pi_entries`。
+3. **SSH 候选主机配置解析缓存**：`getSshCandidates()` 记录 `~/.ssh/config` 及其 `Include` 递归展开的全部配置文件路径 `mtimeMs` 摘要与已接入主机别名集合摘要，未发生变更时直接复用上次解析结果。
+
+### 7.3 渲染层三级轮询、按视图裁剪 IPC 扇出与组件计时器门控（`src/renderer/`）
+1. **多源最严格窗口活跃态同步**：
+   - `App.tsx` 初始化调用 `potsAdapter.getWindowActivity?.()` 并订阅 `onWindowActivityChanged`，同时结合浏览器 `document.visibilityState` 与 `window` `focus`/`blur` 事件取最严格活跃态（任一信号源指示不可见即为 `'hidden'`，任一信号源指示失焦即为 `'unfocused'`），实时同步至 `document.documentElement.dataset.windowActivity`。
+2. **三级定时轮询与切回前台即时刷新状态机**：
+   - `windowActivity === 'active'`：轮询周期 `baseIntervalMs = Math.max(2_000, runtimeConfig?.pollIntervalMs ?? 5_000)`（默认 `5s`）；
+   - `windowActivity === 'unfocused'`：轮询周期自动退避至 `unfocusedIntervalMs = Math.max(30_000, baseIntervalMs * 6)`（默认 `30s`）；
+   - `windowActivity === 'hidden'`：卸载轮询定时器（后台隐藏或最小化期间 `0` 次轮询唤醒）；
+   - **切回前台即时刷新**：当 `windowActivity` 由 `'hidden'` 或 `'unfocused'` 跃迁回 `'active'` 且距上次刷新完成时间 `>= 1_500ms` 时，立即触发一次静默集群刷新并重置轮询计时起点。
+3. **按当前激活视图裁剪 IPC 扇出**：
+   - 首次初始化加载及用户显式运维操作后执行全量数据拉取；
+   - 定时静默轮询默认仅请求 `getClusterSnapshot()` 与 `getAllInterBotMessages()`（若当前已打开某 Bot 或 Channel 详情抽屉，同步刷新对应选中项详情）；
+   - 仅当 `viewMode === 'global-tokens'` 或 `(selectedBotId !== null && activeDetailTab === 'tokens')` 时，定时轮询才附带请求 `getGlobalTokensMetric()`（用户切换至上述视图时立即补拉一次）；
+   - 仅在首次加载或 `hostManagerOpen === true` 时请求 `getSshCandidates()`。
+4. **画布与详情面板计时器门控**：
+   - `TopologyCanvas.tsx` 的相对时间 `nowMs` 定时器：在 `'active'` 态保持 `30_000ms` 周期，`'unfocused'` 态放宽至 `60_000ms`，`'hidden'` 态清除定时器，切回 `'active'` 时立即同步一次当前时间戳；
+   - `LiveSessionTab.tsx` 的实时读数计时器：仅在 `windowActivity === 'active'` 且选中 Bot 存在活跃秒级读数（`workingTyping`、活跃子 Agent 或待触发 `pendingTimers`）时挂载 `1_000ms` 定时器；无活跃秒级读数时降频至 `30_000ms`；在 `'unfocused'` 或 `'hidden'` 态停止定时器并在切回 `'active'` 时立即同步一次当前时间。
+
+### 7.4 空闲 CPU 量化预算门禁
+在本地生产打包产物（`npm run pack`）与标准多主机活跃拓扑（双主机、8 个 Bot、19 条拓扑连线）静置条件下，连续采样 `>= 60` 秒的分进程总计 CPU（Main + Renderer Helper + GPU Helper + Utility Helper）须满足：
+- **前台空闲态**（含未聚焦可见静置 `foreground_idle` 与聚焦活跃静置 `foreground_active_focused`）：总计 CPU 均值 **`< 5%`**；
+- **后台状态**（含失焦退居后台 `background_unfocused`、窗口最小化 `background_minimized`、应用隐藏 `background_hidden`）：总计 CPU 均值均 **`< 1%`**。
+
+---
+
+## 8. 前端视觉重构与交互规范
+
+### 8.1 拓扑连线双维正交编码与按需流光动效（`TopologyEdgeComponent.tsx`、`StatusBadge.tsx` & `index.css`）
 1. **CSS 语义变量新增（`src/renderer/index.css`）**：
    - 亮色主题（`:root, [data-theme="light"]`）：
      `--edge-channel-active: #0284C7; --edge-channel-active-bg: #E0F2FE; --edge-channel-recent: #2563EB; --edge-channel-dormant: #64748B; --edge-mention-active: #7C3AED; --edge-mention-bg: #F3E8FF; --edge-wake-active: #0D9488; --edge-wake-bg: #CCFBF1; --edge-error: #DC2626; --edge-error-bg: #FEF2F2;`
    - 暗色主题（`[data-theme="dark"]`）：
      `--edge-channel-active: #38BDF8; --edge-channel-active-bg: #0C4A6E; --edge-channel-recent: #60A5FA; --edge-channel-dormant: #64748B; --edge-mention-active: #A78BFA; --edge-mention-bg: #2E1065; --edge-wake-active: #2DD4BF; --edge-wake-bg: #115E59; --edge-error: #F87171; --edge-error-bg: #450A0A;`
-2. **正交样式映射表（严禁用虚线区分 `@mention`）**：
+2. **正交样式映射与零空闲帧消耗动效规范（严禁用虚线区分 `@mention`）**：
    - **线型（仅取决于 `recencyTier`）**：
      - `'active'` 与 `'recent'`：`strokeDasharray: undefined`（100% 连续实线，涵盖外部频道边与跨 Bot `@mention` / `pots wake` 边）；
      - `'dormant'`：`strokeDasharray: '5 4'`；
      - `'idle'`：`strokeDasharray: '2 6'`。
-   - **双层流光脉冲（仅当 `recencyTier === 'active'` 且未被聚焦衰减压暗时渲染）**：
-     - 底层 `<BaseEdge>` 保持完整连续实线（确保肉眼识别恒为实线）；
-     - 顶层叠加第二条同 `d` 属性的 `<path className="pots-edge-pulse" />`：`fill="none"`、`stroke={pathwayColor}`、`strokeWidth={baseWidth + 0.8}`、`strokeLinecap="round"`、`strokeDasharray="10 86"`，通过 CSS `@keyframes potsEdgePulse { from { stroke-dashoffset: 96; } to { stroke-dashoffset: 0; } }` 以 `2.6s linear infinite` 沿 `source -> target` 方向平滑推进；在 `@media (prefers-reduced-motion: reduce)` 下自动隐藏脉冲层。
+   - **双层流光脉冲（仅当 `recencyTier === 'active'` 且未被聚焦衰减压暗时渲染，采用有限入场静息 + 悬停按需连续流向）**：
+     - 底层 `<BaseEdge>` 保持完整连续加粗实线；
+     - 顶层保留第二条同 `d` 属性的 `<path className="pots-edge-pulse" />`（`fill="none"`、`stroke={pathwayColor}`、`strokeWidth={baseWidth + 0.8}`、`strokeLinecap="round"`、`strokeDasharray="10 86"`）：在 `@media (prefers-reduced-motion: no-preference)` 下，默认运行有限次入场脉冲 `animation: potsEdgePulse 2.4s linear 2;`（流动 2 个周期共 `4.8s` 后自动进入 `finished` 静止高光点缀态，空闲静置期 0 fps 光栅化消耗）；
+     - 当该边或关联节点处于交互悬停/预览高亮态（`hovered || previewHighlighted`）且窗口处于 `'active'` 态时，叠加类名 `.pots-edge-pulse--interactive`（`animation: potsEdgePulse 2.2s linear infinite;`），按需呈现连续有向流向脉冲；在 `@media (prefers-reduced-motion: reduce)` 下隐藏脉冲层；
+     - 为强化静息态下 `active`（`<= 1h`）与 `recent`（`1~24h`）的正交视觉区分度，`active` 档常驻时间胶囊徽标文本前内嵌一枚 `4px` 静态实心高亮圆点，画布底部图例 `<=1h 活跃` 提示文案同步为 `"近 1 小时内有消息，高亮加粗实线（悬停显示流向脉冲）"`。
+   - **运行态圆点有限呼吸与非 `active` 窗口态全局冻结**：
+     - `.animate-pulse-dot`（用于 `working` Bot 与 `running` 子 Agent）运行有限次状态呼吸 `animation: pulse-dot 1.8s ease-in-out 3;`（`5.4s` 后静息并保留柔和静态状态描边光环，在父容器 `.group:hover` 时按需恢复交互呼吸）；
+     - 全局后台动画冻结规则：`:root[data-window-activity="hidden"] *, :root[data-window-activity="unfocused"] * { animation-play-state: paused !important; }`，窗口一旦失焦、最小化或隐藏，所有未结束动画立即在合成器层零开销挂起。
    - **终点方向箭头（自定义 SVG `<marker>` 或差异化 Marker）**：
      - 外部频道流：紧凑开放折线箭头（`6×6px`）；
      - 跨 Bot `@mention`（`shared-channel-mention`）：靛紫实心闭合三角箭头（`7×7px`）；
      - 跨 Bot `pots wake` / `pots chat`：青绿实心闭合有向箭头（`7×7px`）；
      - 异常告警（`hasError`）：珊瑚红实心闭合箭头。
 
-### 7.2 时间胶囊确定性走廊防遮挡布局算法（`src/renderer/utils/edgeBadgeLayout.ts`）
+### 8.2 时间胶囊确定性走廊防遮挡布局算法（`src/renderer/utils/edgeBadgeLayout.ts`）
 为确保常驻时间胶囊在 `1440×900` 与 `1280×800` 下零遮挡卡片、零相互压盖，由纯函数 `computeEdgeBadgePlacements` 统一计算每条可见边的胶囊显示策略与精确画布坐标 `(badgeX, badgeY)`：
 
 1. **紧凑文案格式**：
@@ -683,7 +812,7 @@ export interface TokenCostCalcResult {
    - `bot-to-bot` 边：从正交折线段集合中选取**完全不与任何 `forbiddenRects` 相交的最长走廊直线段**（如 `24px` 水平行走廊中线 `y = rowBottom + 12` 或 `48px` 垂直列走廊中线 `x = colRight + 24`），取该无遮挡走廊段中点为初始 `(x0, y0)`。
    - **优先级碰撞消解**：将候选胶囊按 `isHoveredEdge > isFocusedEdge > hasError > active > recent > dormant` 排序依次放入已占用胶囊矩形集 `placedBadges`；若新胶囊与已有胶囊距离 `< 4px` 或触碰 `forbiddenRects`，在所属走廊允许轴向上按 `[+22, -22, +44, -44]`（主干走廊同步尝试左右微轨 `298 / 350`）搜索最近无冲突安全位；若全部安全候选位均冲突且当前处于未聚焦默认态，自动折叠低优先级 `dormant` 常驻胶囊（悬停单边时恒以最高 Z-index 浮层完整渲染）。
 
-### 7.3 正式版空态接入向导与 `gw_spans` 分页视图规范
+### 8.3 正式版空态接入向导与 `gw_spans` 分页视图规范
 1. **正式版 `EmptyClusterGuide.tsx`**：
    - 标题：`当前未发现已接入的 Pots Bot 实例`；
    - 状态区：以等宽列表展示 `runtimeConfig.effectiveLocalHomes` 的探测路径、目录存在性与 `Gateway` 运行状态；
@@ -698,11 +827,26 @@ export interface TokenCostCalcResult {
      - 右侧分页状态与翻页按钮：`第 ${page} / ${totalPages} 页（共 ${total} 条）`、`上一页`、`下一页`；
    - 当 `traceFocusIntent` 到达且 `intentSeq` 未消费时：重置筛选为 `{ reason: 'all', status: 'all', searchQuery: '' }`，调用 `potsAdapter.getBotTracePage(botId, { pageSize: 20, focusTraceId: intent.traceId })`，将返回页设为当前页并选中 `intent.traceId`，随即调用 `onConsumeTraceFocusIntent(intent.intentSeq)` 释放意图，确保后续点击其他 Trace 与翻页 100% 自由响应。
 
+### 8.4 主机采集失败、降级缓存与确实停机 UI 区分规范
+渲染层须严格消费 `host.collectionStatus` 与 `host.collectionError`，消除采集异常与真实停机之间的视觉混淆：
+1. **拓扑主机容器卡片（`src/renderer/components/topology/HostGroupNode.tsx`）**：
+   - 顶部状态行按以下确定性优先级渲染：
+     1. `restartingGateway === true`：展示重启进行中过渡态；
+     2. `host.collectionStatus === 'error'`：渲染红色告警圆点与 `采集失败 · ${host.collectionError?.summary}`，悬浮提示展示错误码与脱敏 `detail`，Bot 计数位隐藏 `0 Bots`（显示 `状态未知` 或省略）；对 `重启 Gateway` 操作提供不可达状态提示或禁用保护；
+     3. `host.collectionStatus === 'degraded' && host.collectionError !== undefined`：渲染黄色警示圆点，保留上次成功快照的 Gateway 状态与 Bot 卡片列表，并叠加 `同步异常（缓存）` 徽标与脱敏错误悬浮详情；
+     4. `host.gateway.running === true`：渲染绿色圆点与 `Gateway 运行中 · PID ${pid} · ${botCount} Bots`；
+     5. `host.collectionStatus === 'ok' && !host.gateway.running`（含未设置 `collectionStatus` 的兼容离线正常扫描态）：渲染灰/黄色停机圆点与 `Gateway 未运行 · ${botCount} Bots`。
+2. **左栏主机目录树（`src/renderer/components/layout/LeftSidebar.tsx`）**：
+   - `host.collectionStatus === 'error'` 时，主机标题行渲染错误态圆点/徽标，展开区展示 `采集失败：${host.collectionError?.summary}`（替代 `无匹配 Bot` 文案）；
+   - `host.collectionStatus === 'degraded' && host.collectionError !== undefined` 时，在主机标题行展示同步异常/陈旧缓存标记。
+3. **主机管理弹窗（`src/renderer/components/modals/HostManagerModal.tsx`）**：
+   - 已接入主机卡片存在 `host.collectionError` 时，以独立错误提示条展示错误码 `code`、`summary` 及脱敏 `detail`，在布局与文案上清晰区分「采集失败（Gateway 状态未知）」「同步异常（展示上次成功缓存）」与「已连通 · Gateway 未运行」。
+
 ---
 
-## 8. 测试架构、增强夹具与开源防泄漏门禁
+## 9. 测试架构、增强夹具与开源防泄漏门禁
 
-### 8.1 增强隔离测试与开源展示截图夹具（`tests/fixtures/createPotsFixture.ts`）
+### 9.1 增强隔离测试与开源展示截图夹具（`tests/fixtures/createPotsFixture.ts`）
 扩展 `createPotsFixture`（或提供 `createShowcaseClusterFixture` 模式），生成 100% 遵循 RFC 2606 / RFC 5737 虚构标识的真实临时多 `$POTS_HOME` 目录与真实 32 表 `bot.sqlite` 数据库：
 1. **多主机与多状态覆盖**：通过多个隔离本地 `$POTS_HOME` 目录（或结合受控本地 SSH 回环探测脚本）呈现 2~3 个主机容器与 8~10 个涵盖 `working`、`waiting`、`idle`、`error`、`offline` 的 Bot 实例（通用命名如 `coordinator`、`architect`、`backend-worker`、`ui-builder`、`qa-runner`、`ops-agent`、`mail-triage`、`alert-watcher`）。
 2. **4 档连线活跃度全覆盖**：在 `gw_messages` 与 `gw_events` 中精确构造距 `now` 为 `4m` / `22m`（`active <= 1h`）、`3h` / `14h`（`recent 1h~24h`）、`2d` / `5d`（`dormant > 24h`）及无消息记录（`idle`）的外部具名频道与跨 Bot `@mention`、`pots wake` 样本。
@@ -710,17 +854,19 @@ export interface TokenCostCalcResult {
 4. **多级前缀零账单模型样本**：写入 `agy/gemini-4-neon`、`agy/gemini-4-carbon`、`magpie/google/models/gemini-4-hydrogen`、`agy/claude-opus-5-5`、`google-decisions/gemini-decision-1` 且原生 `usage.cost.total = 0` 的真实 Token 记录，以及 `ollama/qwen3:32b` 本地免费模型记录。
 5. **多态嵌套子 Agent 样本**：构造 3 层子 Agent 树，同时覆盖在线 `control.sock` 汇报活跃的 `running` / `waiting` 子 Agent，以及 `control.sock` 汇报 `since: undefined`（或离线 `pi_tasks.status = 'terminal'`）的 `completed`、`failed`、`aborted`、`stopped` 历史子 Agent（含多轮追单残留旧 `endedAt` 但新 `since` 正在运行的边界用例）。
 
-### 8.2 自动化集成测试与 Electron 点击 E2E 规范
+### 9.2 自动化集成测试、Electron 点击 E2E 与空闲 CPU 采样门禁
 1. **自动化集成测试（`tests/integration/`，零单元测试）**：
    - `model-pricing.integration.test.ts`：启动本地临时 HTTP 服务模拟 `Models.dev` JSON（经 `POTS_UI_MODELS_DEV_URL` 注入），验证 `userData/models-dev-cache.json` 原子落盘、24h TTL 命中、HTTP 超时/500 静默降级至离线兜底表、多级前缀与快照日期归一化、长上下文 `tiers` 阶梯计费、本地 `ollama/*` 保持 `$0.00` 以及本机与 SSH Worker 计费结果完全一致；
    - `trace-pagination-and-subagents.integration.test.ts`：验证 > 35 条 Trace 的两阶段服务端分页、按 `reason` / `error` / `searchQuery` 过滤、`focusTraceId` 跨页页码自动定位，以及子 Agent 7 态状态机在「`GET /children` 返回全量历史记录」「多轮追单保留旧 `endedAt`」「离线陈旧 `since` 但 `pi_tasks` 已 `terminal`」「`call.output` 为 `{ line, at }` 对象」四种边界下的零误判与零异常；
    - `topology-recency-and-redaction.integration.test.ts`：验证 `TopologyEdge` 的 `lastMessageAt`、`recencyTier`（4 档）、`messageCount24h`、`totalMessageCount` 精确聚合，以及双层 `[secret]` 掩码零明文泄漏；
-   - `restricted-ops-and-safety.integration.test.ts`：验证 `POTS_UI_PROTECT_REAL_HOME=1` 生产保护锁拦截与隔离夹具内真实 `restartBot`、`restartHostGateway` 闭环。
-2. **真实 Electron 应用点击 E2E 与公开截图生成（`tests/e2e/`）**：
+   - `restricted-ops-and-safety.integration.test.ts`：验证 `POTS_UI_PROTECT_REAL_HOME=1` 生产保护锁拦截与隔离夹具内真实 `restartBot`、`restartHostGateway` 闭环；
+   - SSH 大载荷与容错采集、窗口三态及缓存集成测试：验证传入 `>= 1,800` 条目（`> 400 KB` JSON）`pricingCatalog` 时远端脚本零 `POTS_UI_REMOTE_PAYLOAD_B64` 环境变量导出且经 `stdin` gzip 正常返回 `collectionStatus: 'ok'`；验证 `ERR_SSH_AUTH`、`ERR_SSH_EXEC`、`ERR_SSH_REMOTE_NODE`、`ERR_SSH_TIMEOUT`、`ERR_POTS_HOME_MISSING` 五类错误分支不污染成功缓存且 `detail` 完成脱敏；验证首次成功后再失败进入 `collectionStatus: 'degraded'` 并保留上次成功 `bots`；验证 SSH 连通但无存活 Gateway 时返回 `collectionStatus: 'ok'` 与 `gateway.running: false`；验证无 `bin/pots` 且 `PATH` 存在旧版 Node（如 v18）时正确回退命中高版本 Node（`v24+`）；验证 `computeWindowActivity` 三态推导、集群刷新 Singleflight 并发合并及 SQLite / SSH 配置 `mtime` 缓存命中与失效。
+2. **真实 Electron 应用点击 E2E、公开截图与同口径空闲 CPU 验收（`tests/e2e/` & 生产包测量）**：
    - `real-cluster.e2e.spec.ts`：直连本机真实 `~/.pots`（开启 `POTS_UI_PROTECT_REAL_HOME=1`），验证双分辨率（`1440×900` / `1280×800`）亮/暗拓扑连线活跃度与时间胶囊零遮挡、本机非 `$0.00` 等效费用显示、历史已终结子 Agent 零误报为 `running`、数百条 `gw_spans` 分页翻页与筛选及跨视图跳转定位零锁死、只读配置 `[secret]` 脱敏与重启弹窗取消闭环；
-   - `fixture-ops-and-showcase.e2e.spec.ts`：基于隔离真实 SQLite 夹具验证空态首次接入向导（断言零 Demo 按钮残留）、真实单 Bot 与 Gateway 重启闭环，并在 `1440×900` 下经真实 Electron 采集链路重新生成 `docs/images/*.png` 全部 7 张公开脱敏展示截图。
+   - `fixture-cluster-and-ops.e2e.spec.ts`（及展示截图套件）：基于隔离真实 SQLite 夹具验证空态首次接入向导（零 Demo 按钮残留）、首屏 `path.pots-edge-pulse` 节点存在与有限周期后静息、悬停激活 `.pots-edge-pulse--interactive`、非 `active` 窗口态动画暂停与切回 `active` `< 1s` 即时刷新、主机采集 `error` / `degraded` / `ok`（停机）三态视觉区分、真实单 Bot 与 Gateway 重启闭环，以及 `docs/images/*.png` 公开脱敏截图生成；
+   - **生产打包同口径空闲 CPU 连续采样门禁**：在最新 `npm run pack` 产物上对 `foreground_idle`、`foreground_active_focused`、`background_unfocused`、`background_minimized`、`background_hidden` 各连续采样 `>= 60` 秒，满足前台 `< 5%`、后台 `< 1%` 硬指标。
 
-### 8.3 公开仓库防泄漏门禁
+### 9.3 公开仓库防泄漏门禁
 在提交或发布前，对全部 Git 受追踪文件（含 `docs/prd/`、`docs/rfc/`、`README*.md`、`src/`、`tests/`）执行正则审计，以下任一类别命中数大于 `0` 即阻断合入：
 1. `.agent/` 内部编排路径被纳入 Git 追踪；
 2. 真实操作系统个人主目录绝对路径、私人计算机名或私有集群实例名；
