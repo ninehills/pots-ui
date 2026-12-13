@@ -11,6 +11,7 @@ export interface LaunchPotsOptions {
   readonly env?: Readonly<Record<string, string>>;
   readonly viewport?: { readonly width: number; readonly height: number };
   readonly userDataDir?: string;
+  readonly settleDelayMs?: number;
 }
 
 export interface PotsElectronSession {
@@ -77,10 +78,15 @@ export async function launchPotsElectron(options?: LaunchPotsOptions): Promise<P
   delete childEnv.POTS_UI_LOCAL_HOST_ALIASES;
   delete childEnv.POTS_UI_DISPLAY_HOME;
   delete childEnv.POTS_UI_SSH_CONFIG_PATH;
+  delete childEnv.POTS_UI_SSH_DIR;
   delete childEnv.POTS_UI_SSH_BIN;
   delete childEnv.POTS_UI_MODELS_DEV_URL;
   delete childEnv.POTS_UI_MODELS_DEV_V2_URL;
   delete childEnv.POTS_UI_DISABLE_REMOTE_PRICING;
+  delete childEnv.POTS_UI_TEST_STARTUP_DELAY_MS;
+  delete childEnv.POTS_UI_TEST_FAIL_FIRST_SNAPSHOT;
+  delete childEnv.POTS_UI_READ_ONLY;
+  delete childEnv.POTS_UI_AUTH_TOKEN;
 
   Object.assign(childEnv, options?.env ?? {}, {
     POTS_UI_TEST_MODE: '1',
@@ -131,7 +137,7 @@ export async function launchPotsElectron(options?: LaunchPotsOptions): Promise<P
     viewport,
   );
   await page.setViewportSize(viewport);
-  await waitForLayoutSettled(page, 400);
+  await waitForLayoutSettled(page, options?.settleDelayMs ?? 400);
 
   const assertNoErrors = (): void => {
     expect(consoleErrors, `console.error detected:\n${consoleErrors.join('\n')}`).toEqual([]);
