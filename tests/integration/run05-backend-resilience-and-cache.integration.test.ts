@@ -3,12 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
+import type { BrowserWindow, IpcMain } from 'electron';
 import {
   buildRemoteBootstrapScript,
   buildSshArgs,
   collectSshHostSnapshot,
+  testSshConnection,
 } from '../../src/main/collectors/sshCollector.js';
-import { PotsBackendService } from '../../src/main/ipcHandlers.js';
+import { PotsBackendService, registerPotsIpcHandlers } from '../../src/main/ipcHandlers.js';
 import {
   computeWindowActivity,
   WindowActivityDeduplicator,
@@ -249,6 +251,7 @@ describe('run05-backend-resilience-and-cache integration', () => {
       userDataDir: remoteFixture.userDataDir,
       homeDir: os.homedir(),
       sshTimeoutMs: 1200,
+      explicitRefreshReuseWindowMs: 0,
       env: {
         ...process.env,
         POTS_UI_LOCAL_HOMES: emptyLocalDir,
@@ -663,6 +666,240 @@ describe('run05-backend-resilience-and-cache integration', () => {
 
     const tokensAfterWrite = await service.getGlobalTokensMetric();
     expect(tokensAfterWrite.byBot?.['alpha-bot']).not.toBe(tokensFirst.byBot?.['alpha-bot']);
+
+    service.dispose();
+  });
+
+  it('does not self-poll in registerPotsIpcHandlers, reuses snapshot in short window after scanLocalPots, and redacts testSshConnection errors', async () => {
+    const localFixture = await createPotsFixture({
+      prefix: 'pots-run05-r1-local-',
+      withGateway: true,
+    });
+    handles.push(localFixture);
+    const remoteFixture = await createPotsFixture({
+      prefix: 'pots-run05-r1-remote-',
+      withGateway: false,
+    });
+    handles.push(remoteFixture);
+
+    const invocationLogPath = path.join(localFixture.rootDir, 'r1-ssh-calls.log');
+    const mockSshScript = path.join(localFixture.rootDir, 'mock-ssh-count.sh');
+    fs.writeFileSync(
+      mockSshScript,
+      ['#!/bin/sh', `echo "call" >> "${invocationLogPath}"`, 'exec /bin/sh -s'].join('\n'),
+      { encoding: 'utf8', mode: 0o755 },
+    );
+
+    const service = new PotsBackendService({
+      userDataDir: localFixture.userDataDir,
+      homeDir: localFixture.rootDir,
+      sshTimeoutMs: 10_000,
+      explicitRefreshReuseWindowMs: 150,
+      env: {
+        ...process.env,
+        POTS_UI_LOCAL_HOMES: localFixture.potsHome,
+        POTS_UI_SSH_BIN: mockSshScript,
+        POTS_UI_TEST_MODE: '1',
+        POTS_UI_PROTECT_REAL_HOME: '1',
+      },
+    });
+
+    await service.addSshHost({
+      alias: 'r1-remote',
+      host: '198.51.100.91',
+      port: 22,
+      user: 'ops',
+      authMethod: 'ssh-agent',
+      potsHome: remoteFixture.potsHome,
+      fromSshConfig: false,
+    });
+
+    // 1. registerPotsIpcHandlers 不再在后台自发触发 poll 轮询
+    const registeredHandlers = new Map<string, (...args: unknown[]) => unknown>();
+    const sentEvents: Array<{ readonly channel: string; readonly payload: unknown }> = [];
+    const fakeIpcMain = {
+      handle: (channel: string, listener: (...args: unknown[]) => unknown) => {
+        registeredHandlers.set(channel, listener);
+      },
+      removeHandler: (channel: string) => {
+        registeredHandlers.delete(channel);
+      },
+    } as unknown as IpcMain;
+    const fakeWindow = {
+      isDestroyed: () => false,
+      isVisible: () => true,
+      isMinimized: () => false,
+      isFocused: () => false,
+      webContents: {
+        send: (channel: string, payload: unknown) => {
+          sentEvents.push({ channel, payload });
+        },
+      },
+    } as unknown as BrowserWindow;
+
+    fs.writeFileSync(invocationLogPath, '', 'utf8');
+    const originalGetPollIntervalMs = service.getPollIntervalMs.bind(service);
+    service.getPollIntervalMs = () => 30;
+    const registered = registerPotsIpcHandlers({
+      ipcMain: fakeIpcMain,
+      service,
+      getWindows: () => [fakeWindow],
+    });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      const pollCalls = fs
+        .readFileSync(invocationLogPath, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean);
+      expect(pollCalls).toHaveLength(0);
+      expect(sentEvents).toHaveLength(0);
+      expect(registeredHandlers.size).toBeGreaterThan(0);
+    } finally {
+      registered.dispose();
+      service.getPollIntervalMs = originalGetPollIntervalMs;
+    }
+    expect(registeredHandlers.size).toBe(0);
+
+    // 2. scanLocalPots 紧接 getClusterSnapshot 在短窗口内复用缓存，超过短窗口或配置变更后正常重新采集
+    fs.writeFileSync(invocationLogPath, '', 'utf8');
+    await service.scanLocalPots();
+    const afterScanSnap = await service.getClusterSnapshot();
+    expect(afterScanSnap.hosts.some((h) => h.alias === 'r1-remote')).toBe(true);
+    const countRightAfterScan = fs
+      .readFileSync(invocationLogPath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean).length;
+    expect(countRightAfterScan).toBe(1);
+
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    await service.getClusterSnapshot();
+    const countAfterWindow = fs
+      .readFileSync(invocationLogPath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean).length;
+    expect(countAfterWindow).toBe(2);
+
+    await service.scanLocalPots();
+    await service.updateRuntimeConfig({ pollIntervalMs: 6_000 });
+    await service.getClusterSnapshot();
+    const countAfterConfigChange = fs
+      .readFileSync(invocationLogPath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean).length;
+    expect(countAfterConfigChange).toBe(4);
+
+    // 3. testSshConnection 统一脱敏个人主目录与敏感 token，并截断至 <= 200 字符
+    const longSuffix = 'x'.repeat(260);
+    const mockFailSshScript = path.join(localFixture.rootDir, 'mock-ssh-test-redact.sh');
+    fs.writeFileSync(
+      mockFailSshScript,
+      [
+        '#!/bin/sh',
+        `echo "Permission denied for /Users/privateuser/.ssh/id_ed25519 token=sk-proj-secret98765432109876543210 ${longSuffix}" >&2`,
+        'exit 255',
+      ].join('\n'),
+      { encoding: 'utf8', mode: 0o755 },
+    );
+    const failStep1 = await testSshConnection({
+      input: {
+        alias: 'redact-test',
+        host: '198.51.100.92',
+        port: 22,
+        user: 'ops',
+        authMethod: 'ssh-agent',
+        potsHome: remoteFixture.potsHome,
+        fromSshConfig: false,
+      },
+      context: {
+        env: { ...process.env, POTS_UI_SSH_BIN: mockFailSshScript },
+        homeDir: localFixture.rootDir,
+        timeoutMs: 5_000,
+      },
+    });
+    expect(failStep1.ok).toBe(false);
+    const step1Detail = failStep1.steps[0]?.detail ?? '';
+    expect(step1Detail).not.toContain('/Users/privateuser');
+    expect(step1Detail).not.toContain('sk-proj-secret98765432109876543210');
+    expect(step1Detail.length).toBeLessThanOrEqual(200);
+
+    const mockStep2FailScript = path.join(localFixture.rootDir, 'mock-ssh-test-step2.sh');
+    fs.writeFileSync(
+      mockStep2FailScript,
+      [
+        '#!/bin/sh',
+        `printf '{"ok":false,"code":"ERR_SSH_EXEC","error":"failed at /Users/privateuser/work/bot token=ghp_1234567890abcdef1234567890abcdef1234 ${longSuffix}"}'`,
+        'exit 0',
+      ].join('\n'),
+      { encoding: 'utf8', mode: 0o755 },
+    );
+    const failStep2 = await testSshConnection({
+      input: {
+        alias: 'redact-test-2',
+        host: '198.51.100.93',
+        port: 22,
+        user: 'ops',
+        authMethod: 'ssh-agent',
+        potsHome: remoteFixture.potsHome,
+        fromSshConfig: false,
+      },
+      context: {
+        env: { ...process.env, POTS_UI_SSH_BIN: mockStep2FailScript },
+        homeDir: localFixture.rootDir,
+        timeoutMs: 5_000,
+      },
+    });
+    expect(failStep2.ok).toBe(false);
+    const step2Detail = failStep2.steps[1]?.detail ?? '';
+    expect(step2Detail).not.toContain('/Users/privateuser');
+    expect(step2Detail).not.toContain('ghp_1234567890abcdef1234567890abcdef1234');
+    expect(step2Detail.length).toBeLessThanOrEqual(200);
+
+    // 4. NB-02：非标 Node 包装输出含引号/换行时，$BEST_VER 经 tr 过滤仍输出合法 JSON 错误信封
+    const fakeBinDir = path.join(localFixture.rootDir, 'weird-node-bin');
+    const fakeEmptyHome = path.join(localFixture.rootDir, 'weird-home');
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    fs.mkdirSync(fakeEmptyHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeBinDir, 'node'),
+      '#!/bin/sh\nprintf \'18.19.1"bad\\t;ok\'\n',
+      { encoding: 'utf8', mode: 0o755 },
+    );
+    const mockWeirdNodeSsh = path.join(localFixture.rootDir, 'mock-ssh-weird-node.sh');
+    fs.writeFileSync(
+      mockWeirdNodeSsh,
+      [
+        '#!/bin/sh',
+        `sed 's|/opt/homebrew/bin/node|/nonexistent/hb-node|g; s|/usr/local/bin/node|/nonexistent/ul-node|g' | HOME="${fakeEmptyHome}" PATH="${fakeBinDir}:/usr/bin:/bin" /bin/sh -s`,
+      ].join('\n'),
+      { encoding: 'utf8', mode: 0o755 },
+    );
+    const weirdNodeRes = await collectSshHostSnapshot({
+      record: {
+        id: 'ssh-weird-node',
+        alias: 'weird-node',
+        host: '198.51.100.94',
+        port: 22,
+        user: 'ops',
+        authMethod: 'ssh-agent',
+        potsHome: path.join(fakeEmptyHome, '.pots'),
+        fromSshConfig: false,
+      },
+      context: {
+        env: { ...process.env, POTS_UI_SSH_BIN: mockWeirdNodeSsh },
+        homeDir: fakeEmptyHome,
+        timeoutMs: 5_000,
+      },
+      allocateBotId: (_h, f) => f,
+      now: Date.now(),
+    });
+    expect(weirdNodeRes.host.collectionStatus).toBe('error');
+    expect(weirdNodeRes.host.collectionError?.code).toBe('ERR_SSH_REMOTE_NODE');
+    expect(weirdNodeRes.host.collectionError?.detail).toContain('v18.19.1badok');
+    expect(weirdNodeRes.host.collectionError?.detail).not.toContain('"');
 
     service.dispose();
   });

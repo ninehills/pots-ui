@@ -27,10 +27,11 @@ let mainWindow: BrowserWindow | undefined;
 const windowActivityTracker = new WindowActivityDeduplicator();
 
 function isAppCurrentlyHidden(): boolean {
-  if (appHidden) {
-    return true;
+  if (typeof app.isHidden === 'function') {
+    appHidden = app.isHidden();
+    return appHidden;
   }
-  return typeof app.isHidden === 'function' ? app.isHidden() : false;
+  return appHidden;
 }
 
 function readWindowActivityInput(win: BrowserWindow | undefined): {
@@ -113,14 +114,18 @@ function createMainWindow(devServerUrl: string | undefined): BrowserWindow {
     syncWindowActivity();
   });
 
+  const handleWindowVisibleLifecycle = (): void => {
+    appHidden = false;
+    syncWindowActivity();
+  };
   const handleWindowLifecycle = (): void => {
     syncWindowActivity();
   };
-  win.on('show', handleWindowLifecycle);
+  win.on('show', handleWindowVisibleLifecycle);
   win.on('hide', handleWindowLifecycle);
   win.on('minimize', handleWindowLifecycle);
-  win.on('restore', handleWindowLifecycle);
-  win.on('focus', handleWindowLifecycle);
+  win.on('restore', handleWindowVisibleLifecycle);
+  win.on('focus', handleWindowVisibleLifecycle);
   win.on('blur', handleWindowLifecycle);
   win.on('closed', () => {
     if (mainWindow === win) {

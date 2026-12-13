@@ -1,4 +1,5 @@
 .agent/
+.eta/
 node_modules/
 dist/
 dist-electron/

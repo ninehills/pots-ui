@@ -77,6 +77,8 @@ import { ModelPricingService } from './pricing/modelPricingService.js';
 import { RuntimeConfigStore } from './runtimeConfig.js';
 import { assertMutablePotsHome } from './safetyGuard.js';
 
+const DEFAULT_EXPLICIT_REFRESH_REUSE_WINDOW_MS = 1_000;
+
 export interface PotsBackendServiceOptions {
   readonly userDataDir: string;
   readonly env: NodeJS.ProcessEnv;
@@ -84,6 +86,7 @@ export interface PotsBackendServiceOptions {
   readonly sshTimeoutMs?: number;
   readonly opsStopWaitMs?: number;
   readonly opsStartWaitMs?: number;
+  readonly explicitRefreshReuseWindowMs?: number;
   readonly onClusterEvent?: (event: ClusterUpdatedEvent) => void;
 }
 
@@ -289,6 +292,7 @@ export class PotsBackendService implements PotsHostAdapter {
   private readonly sshTimeoutMs: number;
   private readonly opsStopWaitMs?: number;
   private readonly opsStartWaitMs?: number;
+  private readonly explicitRefreshReuseWindowMs: number;
   private readonly onClusterEvent?: (event: ClusterUpdatedEvent) => void;
 
   private readonly sshSnapshotCache = new Map<string, SshHostSnapshotResult>();
@@ -297,6 +301,9 @@ export class PotsBackendService implements PotsHostAdapter {
   private sshCandidatesCache: SshCandidatesCacheEntry | undefined;
   private cachedCluster: CachedClusterState | undefined;
   private clusterConfigGeneration = 0;
+  private lastExplicitRefresh:
+    | { readonly generation: number; readonly completedAt: number }
+    | undefined;
   private inflightClusterRefresh:
     | { readonly generation: number; readonly promise: Promise<CachedClusterState> }
     | undefined;
@@ -307,6 +314,8 @@ export class PotsBackendService implements PotsHostAdapter {
     this.sshTimeoutMs = options.sshTimeoutMs ?? DEFAULT_SSH_COLLECTOR_TIMEOUT_MS;
     this.opsStopWaitMs = options.opsStopWaitMs;
     this.opsStartWaitMs = options.opsStartWaitMs;
+    this.explicitRefreshReuseWindowMs =
+      options.explicitRefreshReuseWindowMs ?? DEFAULT_EXPLICIT_REFRESH_REUSE_WINDOW_MS;
     this.onClusterEvent = options.onClusterEvent;
     this.runtimeStore = new RuntimeConfigStore({
       userDataDir: options.userDataDir,
@@ -344,6 +353,14 @@ export class PotsBackendService implements PotsHostAdapter {
   private invalidateClusterCache(): void {
     this.clusterConfigGeneration += 1;
     this.cachedCluster = undefined;
+    this.lastExplicitRefresh = undefined;
+  }
+
+  private markExplicitRefreshCompleted(): void {
+    this.lastExplicitRefresh = {
+      generation: this.clusterConfigGeneration,
+      completedAt: Date.now(),
+    };
   }
 
   private collectSshHostSnapshotDeduplicated(
@@ -548,6 +565,16 @@ export class PotsBackendService implements PotsHostAdapter {
   }
 
   async getClusterSnapshot(): Promise<GlobalClusterSnapshot> {
+    // 显式操作刚完成强制刷新并广播事件后，渲染层短窗口内的联动拉取直接复用缓存，避免重复全量采集
+    if (
+      this.cachedCluster &&
+      this.lastExplicitRefresh &&
+      this.explicitRefreshReuseWindowMs > 0 &&
+      this.lastExplicitRefresh.generation === this.clusterConfigGeneration &&
+      Date.now() - this.lastExplicitRefresh.completedAt <= this.explicitRefreshReuseWindowMs
+    ) {
+      return this.cachedCluster.snapshot;
+    }
     const state = await this.refreshClusterState();
     return state.snapshot;
   }
@@ -901,6 +928,7 @@ export class PotsBackendService implements PotsHostAdapter {
       throw createIpcError('ERR_NOT_FOUND', `未找到本地主机: ${targetId}`);
     }
     const scannedBots = state.snapshot.bots.filter((bot) => bot.hostId === host.id).length;
+    this.markExplicitRefreshCompleted();
     this.emitClusterEvent('scan');
     return { host, scannedBots };
   }
@@ -931,6 +959,7 @@ export class PotsBackendService implements PotsHostAdapter {
     const addedEdges = state.snapshot.edges.filter(
       (edge) => addedBotIds.has(edge.targetId) || addedBotIds.has(edge.sourceId),
     );
+    this.markExplicitRefreshCompleted();
     this.emitClusterEvent('config');
     return { host, addedBots, addedEdges };
   }
@@ -964,6 +993,7 @@ export class PotsBackendService implements PotsHostAdapter {
         },
       });
       await this.refreshClusterState({ force: true });
+      this.markExplicitRefreshCompleted();
       this.emitClusterEvent('ops');
       return updatedBot;
     }
@@ -980,6 +1010,7 @@ export class PotsBackendService implements PotsHostAdapter {
       });
       const nextState = await this.refreshClusterState({ force: true });
       const updated = nextState.snapshot.bots.find((bot) => bot.id === botId) ?? restartedBot;
+      this.markExplicitRefreshCompleted();
       this.emitClusterEvent('ops');
       return updated;
     }
@@ -1022,6 +1053,7 @@ export class PotsBackendService implements PotsHostAdapter {
       const nextState = await this.refreshClusterState({ force: true });
       const refreshedHost = nextState.snapshot.hosts.find((item) => item.id === hostId) ?? result.host;
       const refreshedBots = nextState.snapshot.bots.filter((bot) => bot.hostId === hostId);
+      this.markExplicitRefreshCompleted();
       this.emitClusterEvent('ops');
       return {
         host: refreshedHost,
@@ -1048,6 +1080,7 @@ export class PotsBackendService implements PotsHostAdapter {
       const nextState = await this.refreshClusterState({ force: true });
       const refreshedHost = nextState.snapshot.hosts.find((item) => item.id === hostId) ?? result.host;
       const refreshedBots = nextState.snapshot.bots.filter((bot) => bot.hostId === hostId);
+      this.markExplicitRefreshCompleted();
       this.emitClusterEvent('ops');
       return {
         host: refreshedHost,
@@ -1066,9 +1099,9 @@ export class PotsBackendService implements PotsHostAdapter {
 export function registerPotsIpcHandlers(params: {
   readonly ipcMain: IpcMain;
   readonly service: PotsBackendService;
-  readonly getWindows: () => readonly BrowserWindow[];
+  readonly getWindows?: () => readonly BrowserWindow[];
 }): { readonly dispose: () => void } {
-  const { ipcMain, service, getWindows } = params;
+  const { ipcMain, service } = params;
 
   ipcMain.handle(POTS_IPC_CHANNELS.RUNTIME_GET_CONFIG, async () => service.getRuntimeConfig());
 
@@ -1156,56 +1189,9 @@ export function registerPotsIpcHandlers(params: {
     service.restartHostGateway(requireNonEmptyString(hostId, 'hostId')),
   );
 
-  // 单飞后台轮询：避免远端高延迟导致轮询重叠，窗口全部隐藏或最小化时自动休眠
-  let pollingInFlight = false;
-  let timer: NodeJS.Timeout | undefined;
-  let disposed = false;
-
-  const broadcast = (event: ClusterUpdatedEvent): void => {
-    for (const win of getWindows()) {
-      if (!win.isDestroyed()) {
-        win.webContents.send(POTS_IPC_CHANNELS.EVENT_CLUSTER_UPDATED, event);
-      }
-    }
-  };
-
-  const scheduleNext = (): void => {
-    if (disposed) return;
-    timer = setTimeout(() => {
-      void runPollTick();
-    }, service.getPollIntervalMs());
-  };
-
-  const runPollTick = async (): Promise<void> => {
-    if (disposed) return;
-    const activeWindows = getWindows().filter(
-      (win) => !win.isDestroyed() && win.isVisible() && !win.isMinimized(),
-    );
-    if (activeWindows.length === 0 || pollingInFlight) {
-      scheduleNext();
-      return;
-    }
-    pollingInFlight = true;
-    try {
-      await service.refreshClusterState();
-      broadcast({ updatedAt: Date.now(), reason: 'poll' });
-    } catch {
-      // 后台轮询单次异常不中断主进程
-    } finally {
-      pollingInFlight = false;
-      scheduleNext();
-    }
-  };
-
-  scheduleNext();
-
+  // 轮询完全由渲染层三态窗口状态机单一调度，主进程不再维护独立定时轮询循环
   return {
     dispose: () => {
-      disposed = true;
-      if (timer) {
-        clearTimeout(timer);
-        timer = undefined;
-      }
       for (const channel of Object.values(POTS_IPC_CHANNELS)) {
         if (
           channel !== POTS_IPC_CHANNELS.EVENT_CLUSTER_UPDATED &&

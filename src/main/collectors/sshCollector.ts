@@ -311,7 +311,8 @@ export async function buildRemoteBootstrapScript(
     'fi',
     'if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then',
     '  if [ "$BEST_MAJOR" -gt 0 ]; then',
-    '    printf \'{"ok":false,"code":"ERR_SSH_REMOTE_NODE","error":"远端 Node 版本低于 24（最高检测到 v%s），不支持 node:sqlite"}\' "$BEST_VER"',
+    '    SAFE_VER=$(printf "%s" "$BEST_VER" | tr -cd \'0-9A-Za-z._+-\')',
+    '    printf \'{"ok":false,"code":"ERR_SSH_REMOTE_NODE","error":"远端 Node 版本低于 24（最高检测到 v%s），不支持 node:sqlite"}\' "${SAFE_VER:-$BEST_MAJOR}"',
     '  else',
     '    printf \'{"ok":false,"code":"ERR_SSH_REMOTE_NODE","error":"远端未找到 Node.js 可执行文件"}\'',
     '  fi',
@@ -632,7 +633,8 @@ export async function testSshConnection(params: {
   }
 
   if (outcome.exitCode !== 0 && outcome.stdout.trim().length === 0) {
-    const errDetail = outcome.stderr.trim() || `SSH 退出码 ${String(outcome.exitCode)}`;
+    const errDetail =
+      formatRedactedErrorDetail(outcome.stderr) ?? `SSH 退出码 ${String(outcome.exitCode)}`;
     return {
       ok: false,
       latencyMs: outcome.latencyMs,
@@ -665,7 +667,10 @@ export async function testSshConnection(params: {
 
   const envelope = parseRemoteJsonEnvelope(outcome.stdout);
   if (!envelope || !envelope.ok || !envelope.result) {
-    const step2Detail = envelope?.error ?? (outcome.stderr.trim() || '远端探测返回非预期格式');
+    const step2Detail =
+      formatRedactedErrorDetail(envelope?.error) ??
+      formatRedactedErrorDetail(outcome.stderr) ??
+      '远端探测返回非预期格式';
     return {
       ok: false,
       latencyMs: outcome.latencyMs,
